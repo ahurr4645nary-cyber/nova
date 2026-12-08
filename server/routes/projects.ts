@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { db, getSetting, logError } from '../db.js';
@@ -15,7 +16,7 @@ import {
   upsertProjectFile,
 } from '../projectFiles.js';
 import { TEMPLATES, TEMPLATE_KEYS } from '../templates.js';
-import { LIMITS, UPLOAD_DIR } from '../env.js';
+import { LIMITS, UPLOAD_DIR, SECRET_KEY } from '../env.js';
 
 export const projectsRouter = Router();
 projectsRouter.use(requireAuth);
@@ -106,6 +107,18 @@ projectsRouter.delete(
     const project = requireProject(String(req.params.id), req.user!.id);
     db.prepare('DELETE FROM projects WHERE id = ?').run(project.id);
     res.json({ ok: true });
+  }),
+);
+
+projectsRouter.get(
+  '/projects/:id/preview-token',
+  asyncRoute(async (req, res) => {
+    const project = requireProject(String(req.params.id), req.user!.id);
+    res.json({
+      token: createPreviewToken(project.id, req.user!.id),
+      path: project.preview_path,
+      expiresInMs: PREVIEW_TOKEN_TTL_MS,
+    });
   }),
 );
 
