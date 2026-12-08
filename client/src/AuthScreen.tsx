@@ -91,6 +91,16 @@ export function AuthScreen({ boot, onAuthed }: Props) {
 
       <section className="auth-panel">
         <div className="auth-card">
+          {/* Below 1024px the hero is hidden, so the language switch must live in the card. */}
+          <div className="auth-card-top">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setLocale(locale === 'en' ? 'ar' : 'en')}
+            >
+              <Icon name="globe" size={15} /> {locale === 'en' ? 'العربية' : 'English'}
+            </button>
+          </div>
           <div className="auth-tabs" role="tablist">
             <button
               type="button"
