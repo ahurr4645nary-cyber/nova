@@ -205,14 +205,16 @@ export function ConfirmButton({
   onConfirm,
   children,
   className = 'btn btn-ghost',
-  confirmLabel,
-  cancelLabel,
+  label,
+  confirmLabel = 'Confirm',
+  cancelLabel = 'Cancel',
 }: {
   onConfirm: () => void;
-  children: ReactNode;
+  children?: ReactNode;
   className?: string;
-  confirmLabel: string;
-  cancelLabel: string;
+  label?: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
 }) {
   const [armed, setArmed] = useState(false);
   useEffect(() => {
@@ -234,7 +236,13 @@ export function ConfirmButton({
     );
   }
   return (
-    <button type="button" className={className} onClick={() => setArmed(true)}>
+    <button
+      type="button"
+      className={className}
+      onClick={() => setArmed(true)}
+      aria-label={label}
+      title={label}
+    >
       {children}
     </button>
   );
