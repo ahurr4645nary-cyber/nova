@@ -26,6 +26,7 @@ export function Workspace({ projectId, projects, onProjectChange, refreshToken }
   const [fileLoading, setFileLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [previewKey, setPreviewKey] = useState(0);
+  const [previewToken, setPreviewToken] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
   const [newPath, setNewPath] = useState('');
   const [creating, setCreating] = useState(false);
@@ -52,6 +53,27 @@ export function Workspace({ projectId, projects, onProjectChange, refreshToken }
   useEffect(() => {
     void loadProject();
   }, [loadProject, refreshToken]);
+
+  // The preview iframe is sandboxed without allow-same-origin, so it cannot send the
+  // session cookie. Fetch a short-lived signed token scoped to this project instead.
+  useEffect(() => {
+    if (!projectId) {
+      setPreviewToken(null);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const data = await api.get<{ token: string }>(`/projects/${projectId}/preview-token`);
+        if (!cancelled) setPreviewToken(data.token);
+      } catch {
+        if (!cancelled) setPreviewToken(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, previewKey, refreshToken]);
 
   const openFile = useCallback(
     async (path: string) => {
@@ -163,7 +185,11 @@ export function Workspace({ projectId, projects, onProjectChange, refreshToken }
     );
   }
 
-  const previewSrc = previewUrl(projectId, project?.preview_path ?? 'index.html');
+  const previewSrc = previewUrl(
+    projectId ?? '',
+    project?.preview_path ?? 'index.html',
+    previewToken ?? undefined,
+  );
 
   return (
     <div className="workspace">
@@ -210,7 +236,7 @@ export function Workspace({ projectId, projects, onProjectChange, refreshToken }
             <iframe
               key={`${projectId}-${previewKey}`}
               title={t('workspace.preview')}
-              src={previewSrc}
+              src={previewToken ? previewSrc : undefined}
               sandbox="allow-scripts allow-forms allow-modals allow-popups"
               referrerPolicy="no-referrer"
             />
