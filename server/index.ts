@@ -3,7 +3,7 @@ import helmet from 'helmet';
 import compression from 'compression';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DATA_DIR, CLIENT_DIST, IS_PROD, PORT, UPLOAD_DIR } from './env.js';
+import { DATA_DIR, CLIENT_DIR, IS_PROD, PORT, UPLOAD_DIR } from './env.js';
 import { migrate, seedSettings, db, getSetting, logError, publicSettings } from './db.js';
 import { attachUser } from './auth.js';
 import { ApiError } from './util.js';
@@ -69,18 +69,18 @@ app.use('/api', (_req, res) => {
 });
 
 // Static client assets (production build) with long-lived caching for hashed files.
-if (fs.existsSync(CLIENT_DIST)) {
+if (fs.existsSync(CLIENT_DIR)) {
   app.use(
     '/assets',
-    express.static(path.join(CLIENT_DIST, 'assets'), { immutable: true, maxAge: '1y', fallthrough: true }),
+    express.static(path.join(CLIENT_DIR, 'assets'), { immutable: true, maxAge: '1y', fallthrough: true }),
   );
-  app.use(express.static(CLIENT_DIST, { index: false, maxAge: '1h' }));
+  app.use(express.static(CLIENT_DIR, { index: false, maxAge: '1h' }));
   app.get('/*splat', (req, res, next) => {
     if (req.path.startsWith('/api/')) {
       next();
       return;
     }
-    res.sendFile(path.join(CLIENT_DIST, 'index.html'));
+    res.sendFile(path.join(CLIENT_DIR, 'index.html'));
   });
 } else {
   app.get('/', (_req, res) => {

@@ -118,7 +118,7 @@ adminRouter.post(
 adminRouter.patch(
   '/providers/:id',
   asyncRoute(async (req, res) => {
-    const existing = providerRow(req.params.id);
+    const existing = providerRow(String(req.params.id));
     const parsed = providerSchema.partial().safeParse(req.body ?? {});
     if (!parsed.success) fail(400, 'Invalid provider update', 'invalid_input');
     const nextKey = parsed.data.apiKey === undefined ? existing.api_key_enc : parsed.data.apiKey ? encryptSecret(parsed.data.apiKey.trim()) : null;
@@ -138,7 +138,7 @@ adminRouter.patch(
 adminRouter.delete(
   '/providers/:id',
   asyncRoute(async (req, res) => {
-    const existing = providerRow(req.params.id);
+    const existing = providerRow(String(req.params.id));
     db.prepare('DELETE FROM ai_providers WHERE id = ?').run(existing.id);
     res.json({ ok: true });
   }),
@@ -147,7 +147,7 @@ adminRouter.delete(
 adminRouter.post(
   '/providers/:id/test',
   asyncRoute(async (req, res) => {
-    const existing = providerRow(req.params.id);
+    const existing = providerRow(String(req.params.id));
     const apiKey = decryptSecret(existing.api_key_enc);
     if (!apiKey) fail(400, 'This provider has no API key yet', 'missing_key');
     try {
@@ -173,7 +173,7 @@ const modelSchema = z.object({
 adminRouter.post(
   '/providers/:id/models',
   asyncRoute(async (req, res) => {
-    const provider = providerRow(req.params.id);
+    const provider = providerRow(String(req.params.id));
     const parsed = modelSchema.safeParse(req.body ?? {});
     if (!parsed.success) fail(400, 'Model id and display name are required', 'invalid_input');
     const existing = db
@@ -203,7 +203,7 @@ adminRouter.post(
 adminRouter.patch(
   '/models/:id',
   asyncRoute(async (req, res) => {
-    const row = db.prepare('SELECT * FROM ai_models WHERE id = ?').get(req.params.id) as
+    const row = db.prepare('SELECT * FROM ai_models WHERE id = ?').get(String(req.params.id)) as
       | { id: string; model_id: string; display_name: string; enabled: number; context_window: number; max_output: number }
       | undefined;
     if (!row) fail(404, 'Model not found', 'model_not_found');
@@ -223,7 +223,7 @@ adminRouter.patch(
 adminRouter.delete(
   '/models/:id',
   asyncRoute(async (req, res) => {
-    db.prepare('DELETE FROM ai_models WHERE id = ?').run(req.params.id);
+    db.prepare('DELETE FROM ai_models WHERE id = ?').run(String(req.params.id));
     res.json({ ok: true });
   }),
 );
@@ -231,11 +231,11 @@ adminRouter.delete(
 adminRouter.post(
   '/models/:id/default',
   asyncRoute(async (req, res) => {
-    const row = db.prepare('SELECT id FROM ai_models WHERE id = ?').get(req.params.id);
+    const row = db.prepare('SELECT id FROM ai_models WHERE id = ?').get(String(req.params.id));
     if (!row) fail(404, 'Model not found', 'model_not_found');
     const tx = db.transaction(() => {
       db.prepare('UPDATE ai_models SET is_default = 0').run();
-      db.prepare('UPDATE ai_models SET is_default = 1 WHERE id = ?').run(req.params.id);
+      db.prepare('UPDATE ai_models SET is_default = 1 WHERE id = ?').run(String(req.params.id));
     });
     tx();
     res.json({ ok: true });
@@ -298,7 +298,7 @@ adminRouter.patch(
     const schema = z.object({ role: z.enum(['owner', 'admin', 'user']) });
     const parsed = schema.safeParse(req.body ?? {});
     if (!parsed.success) fail(400, 'A valid role is required', 'invalid_input');
-    const target = db.prepare('SELECT id, role FROM users WHERE id = ?').get(req.params.id) as { id: string; role: string } | undefined;
+    const target = db.prepare('SELECT id, role FROM users WHERE id = ?').get(String(req.params.id)) as { id: string; role: string } | undefined;
     if (!target) fail(404, 'User not found', 'user_not_found');
     if (req.user!.role !== 'owner') fail(403, 'Only the platform owner can change roles', 'forbidden');
     if (target.role === 'owner') fail(400, 'The platform owner role cannot be changed', 'protected_owner');
@@ -312,7 +312,7 @@ adminRouter.delete(
   '/users/:id',
   asyncRoute(async (req, res) => {
     if (req.user!.role !== 'owner') fail(403, 'Only the platform owner can delete accounts', 'forbidden');
-    const target = db.prepare('SELECT id, role FROM users WHERE id = ?').get(req.params.id) as { id: string; role: string } | undefined;
+    const target = db.prepare('SELECT id, role FROM users WHERE id = ?').get(String(req.params.id)) as { id: string; role: string } | undefined;
     if (!target) fail(404, 'User not found', 'user_not_found');
     if (target.role === 'owner') fail(400, 'The platform owner account cannot be deleted', 'protected_owner');
     db.prepare('DELETE FROM users WHERE id = ?').run(target.id);

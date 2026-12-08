@@ -110,7 +110,7 @@ chatRouter.post(
 chatRouter.get(
   '/conversations/:id',
   asyncRoute(async (req, res) => {
-    const conversation = ownedConversation(req.params.id, req.user!.id);
+    const conversation = ownedConversation(String(req.params.id), req.user!.id);
     const limit = clamp(Number(req.query.limit ?? 200), 1, 500);
     const before = typeof req.query.before === 'string' ? req.query.before : undefined;
     const messages = messageList(conversation.id, limit, before);
@@ -122,7 +122,7 @@ chatRouter.get(
 chatRouter.patch(
   '/conversations/:id',
   asyncRoute(async (req, res) => {
-    const conversation = ownedConversation(req.params.id, req.user!.id);
+    const conversation = ownedConversation(String(req.params.id), req.user!.id);
     const schema = z.object({
       title: z.string().min(1).max(200).optional(),
       projectId: z.string().max(64).nullable().optional(),
@@ -148,7 +148,7 @@ chatRouter.patch(
 chatRouter.delete(
   '/conversations/:id',
   asyncRoute(async (req, res) => {
-    const conversation = ownedConversation(req.params.id, req.user!.id);
+    const conversation = ownedConversation(String(req.params.id), req.user!.id);
     db.prepare('DELETE FROM conversations WHERE id = ? AND owner_id = ?').run(conversation.id, req.user!.id);
     res.json({ ok: true });
   }),

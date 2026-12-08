@@ -73,7 +73,7 @@ projectsRouter.post(
 projectsRouter.get(
   '/projects/:id',
   asyncRoute(async (req, res) => {
-    const project = requireProject(req.params.id, req.user!.id);
+    const project = requireProject(String(req.params.id), req.user!.id);
     res.json({ project, files: listProjectFiles(project.id), stats: projectStats(project.id) });
   }),
 );
@@ -81,7 +81,7 @@ projectsRouter.get(
 projectsRouter.patch(
   '/projects/:id',
   asyncRoute(async (req, res) => {
-    const project = requireProject(req.params.id, req.user!.id);
+    const project = requireProject(String(req.params.id), req.user!.id);
     const schema = z.object({
       name: z.string().min(1).max(120).optional(),
       description: z.string().max(2000).optional(),
@@ -103,7 +103,7 @@ projectsRouter.patch(
 projectsRouter.delete(
   '/projects/:id',
   asyncRoute(async (req, res) => {
-    const project = requireProject(req.params.id, req.user!.id);
+    const project = requireProject(String(req.params.id), req.user!.id);
     db.prepare('DELETE FROM projects WHERE id = ?').run(project.id);
     res.json({ ok: true });
   }),
@@ -112,7 +112,7 @@ projectsRouter.delete(
 projectsRouter.get(
   '/projects/:id/files',
   asyncRoute(async (req, res) => {
-    const project = requireProject(req.params.id, req.user!.id);
+    const project = requireProject(String(req.params.id), req.user!.id);
     res.json({ files: listProjectFiles(project.id), stats: projectStats(project.id) });
   }),
 );
@@ -120,7 +120,7 @@ projectsRouter.get(
 projectsRouter.get(
   '/projects/:id/file',
   asyncRoute(async (req, res) => {
-    const project = requireProject(req.params.id, req.user!.id);
+    const project = requireProject(String(req.params.id), req.user!.id);
     const relPath = sanitizeRelPath(String(req.query.path ?? ''));
     const file = getProjectFile(project.id, relPath);
     if (!file) fail(404, 'File not found in this project', 'file_not_found');
@@ -133,7 +133,7 @@ const writeSchema = z.object({ path: z.string().min(1).max(300), content: z.stri
 projectsRouter.put(
   '/projects/:id/file',
   asyncRoute(async (req, res) => {
-    const project = requireProject(req.params.id, req.user!.id);
+    const project = requireProject(String(req.params.id), req.user!.id);
     const parsed = writeSchema.safeParse(req.body ?? {});
     if (!parsed.success) fail(400, 'A file path and content are required', 'invalid_input');
     const result = upsertProjectFile(project.id, parsed.data.path, parsed.data.content);
@@ -145,7 +145,7 @@ projectsRouter.put(
 projectsRouter.delete(
   '/projects/:id/file',
   asyncRoute(async (req, res) => {
-    const project = requireProject(req.params.id, req.user!.id);
+    const project = requireProject(String(req.params.id), req.user!.id);
     const relPath = sanitizeRelPath(String(req.query.path ?? ''));
     if (relPath === project.preview_path) fail(400, 'The preview entry file cannot be deleted', 'protected_file');
     deleteProjectFile(project.id, relPath);
@@ -178,7 +178,7 @@ const MIME: Record<string, string> = {
 };
 
 previewRouter.get('/:projectId/*splat', asyncRoute(async (req, res) => {
-  const projectId = req.params.projectId;
+  const projectId = String(req.params.projectId);
   const project = db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId) as
     | { id: string; owner_id: string; preview_path: string }
     | undefined;

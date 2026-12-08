@@ -118,7 +118,7 @@ uploadsRouter.get(
 uploadsRouter.delete(
   '/uploads/:id',
   asyncRoute(async (req, res) => {
-    const row = db.prepare('SELECT * FROM uploads WHERE id = ? AND owner_id = ?').get(req.params.id, req.user!.id) as
+    const row = db.prepare('SELECT * FROM uploads WHERE id = ? AND owner_id = ?').get(String(req.params.id), req.user!.id) as
       | { id: string; stored_name: string }
       | undefined;
     if (!row) fail(404, 'File not found', 'upload_not_found');
@@ -136,7 +136,7 @@ uploadsRouter.delete(
 uploadsRouter.post(
   '/uploads/:id/import-to-project',
   asyncRoute(async (req, res) => {
-    const row = db.prepare('SELECT * FROM uploads WHERE id = ? AND owner_id = ?').get(req.params.id, req.user!.id) as
+    const row = db.prepare('SELECT * FROM uploads WHERE id = ? AND owner_id = ?').get(String(req.params.id), req.user!.id) as
       | { id: string; stored_name: string; filename: string; mime: string; kind: string; project_id: string | null }
       | undefined;
     if (!row) fail(404, 'File not found', 'upload_not_found');
