@@ -163,9 +163,10 @@ export async function sendChatMessage(
   if (buffer.trim()) dispatch(buffer);
 }
 
-export function previewUrl(projectId: string, filePath?: string): string {
+export function previewUrl(projectId: string, filePath?: string, token?: string): string {
   const clean = (filePath ?? '').replace(/^\/+/, '');
-  return `${BASE}/preview/${projectId}/${clean}`;
+  if (!token) return `${BASE}/preview/${projectId}/${clean}`;
+  return `${BASE}/preview/${encodeURIComponent(token)}/${projectId}/${clean}`;
 }
 
 export function formatBytes(bytes: number): string {
