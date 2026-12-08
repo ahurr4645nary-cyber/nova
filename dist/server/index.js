@@ -2138,6 +2138,7 @@ init_db();
 init_auth();
 import { Router as Router3 } from "express";
 import { z as z3 } from "zod";
+import crypto4 from "node:crypto";
 import fs3 from "node:fs";
 import path3 from "node:path";
 init_env();
@@ -2224,6 +2225,17 @@ projectsRouter.delete(
   })
 );
 projectsRouter.get(
+  "/projects/:id/preview-token",
+  asyncRoute(async (req, res) => {
+    const project = requireProject(String(req.params.id), req.user.id);
+    res.json({
+      token: createPreviewToken(project.id, req.user.id),
+      path: project.preview_path,
+      expiresInMs: PREVIEW_TOKEN_TTL_MS
+    });
+  })
+);
+projectsRouter.get(
   "/projects/:id/files",
   asyncRoute(async (req, res) => {
     const project = requireProject(String(req.params.id), req.user.id);
@@ -2263,6 +2275,32 @@ projectsRouter.delete(
   })
 );
 var previewRouter = Router3();
+var PREVIEW_TOKEN_TTL_MS = 60 * 60 * 1e3;
+function previewSignature(payload) {
+  return crypto4.createHmac("sha256", SECRET_KEY).update(payload).digest("base64url");
+}
+function createPreviewToken(projectId, userId) {
+  const body = Buffer.from(
+    JSON.stringify({ p: projectId, u: userId, e: Date.now() + PREVIEW_TOKEN_TTL_MS })
+  ).toString("base64url");
+  return `${body}.${previewSignature(body)}`;
+}
+function verifyPreviewToken(token) {
+  const [body, signature] = token.split(".");
+  if (!body || !signature) return null;
+  const expected = previewSignature(body);
+  const given = Buffer.from(signature);
+  const wanted = Buffer.from(expected);
+  if (given.length !== wanted.length || !crypto4.timingSafeEqual(given, wanted)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+    if (typeof parsed.p !== "string" || typeof parsed.u !== "string" || typeof parsed.e !== "number") return null;
+    if (Date.now() > parsed.e) return null;
+    return { projectId: parsed.p, userId: parsed.u };
+  } catch {
+    return null;
+  }
+}
 var MIME = {
   html: "text/html; charset=utf-8",
   htm: "text/html; charset=utf-8",
@@ -2283,21 +2321,19 @@ var MIME = {
   webm: "video/webm",
   woff2: "font/woff2"
 };
-previewRouter.get("/:projectId/*splat", asyncRoute(async (req, res) => {
+previewRouter.get("/:token/:projectId/*splat", asyncRoute(async (req, res) => {
   const projectId = String(req.params.projectId);
+  const claims = verifyPreviewToken(String(req.params.token));
+  if (!claims || claims.projectId !== projectId) {
+    res.status(403).type("text/plain").send("This preview link has expired. Reopen the workspace to refresh it.");
+    return;
+  }
   const project = db.prepare("SELECT * FROM projects WHERE id = ?").get(projectId);
   if (!project) {
     res.status(404).type("text/plain").send("Preview not found");
     return;
   }
-  const cookieHeader = req.headers.cookie ?? "";
-  const token = /nova_session=([^;]+)/.exec(cookieHeader)?.[1];
-  if (!token) {
-    res.status(401).type("text/plain").send("Sign in to view this preview");
-    return;
-  }
-  const session = (await Promise.resolve().then(() => (init_auth(), auth_exports))).sessionUser(decodeURIComponent(token));
-  if (!session || session.user.id !== project.owner_id && session.user.role === "user") {
+  if (project.owner_id !== claims.userId) {
     res.status(403).type("text/plain").send("This preview belongs to another account");
     return;
   }
