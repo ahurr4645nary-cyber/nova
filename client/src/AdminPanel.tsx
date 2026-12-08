@@ -66,7 +66,7 @@ type Tab = 'overview' | 'providers' | 'models' | 'users' | 'settings' | 'logs';
 const KINDS: Provider['kind'][] = ['openai', 'openai_compatible', 'anthropic', 'gemini'];
 
 export function AdminPanel({ me }: { me: User }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const toast = useToast();
 
   const [tab, setTab] = useState<Tab>('overview');
@@ -499,7 +499,7 @@ export function AdminPanel({ me }: { me: User }) {
                     </span>
                   </td>
                   <td>{item.projects}</td>
-                  <td className="muted">{relativeTime(item.created_at)}</td>
+                  <td className="muted">{relativeTime(item.created_at, locale)}</td>
                   <td className="row-actions">
                     {me.role === 'owner' && item.role !== 'owner' ? (
                       <>
@@ -628,7 +628,7 @@ export function AdminPanel({ me }: { me: User }) {
                 <li key={log.id}>
                   <span className="log-scope">{log.scope}</span>
                   <span className="log-message">{log.message}</span>
-                  <span className="muted small">{relativeTime(log.created_at)}</span>
+                  <span className="muted small">{relativeTime(log.created_at, locale)}</span>
                 </li>
               ))}
             </ul>
