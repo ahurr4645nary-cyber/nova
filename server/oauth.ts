@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { Request } from 'express';
 import { Router as createRouter } from 'express';
-import { OAUTH_ENV, SESSION_TTL_MS } from './env.js';
+import { OAUTH_ENV, SESSION_COOKIE, SESSION_TTL_MS } from './env.js';
 import { db } from './db.js';
 import { createSession, findUserByEmail, registerUser, sessionCookie, sessionUser } from './auth.js';
 import { newId, randomToken } from './crypto.js';
@@ -357,7 +357,7 @@ oauthRouter.get('/:provider/callback', async (req, res) => {
 
 export function currentUserFromCookie(req: Request) {
   const cookieHeader = req.headers.cookie ?? '';
-  const token = new RegExp(`${SESSION_COOKIE_NAME}=([^;]+)`).exec(cookieHeader)?.[1];
+  const token = new RegExp(`${SESSION_COOKIE}=([^;]+)`).exec(cookieHeader)?.[1];
   return sessionUser(token ? decodeURIComponent(token) : undefined);
 }
 
