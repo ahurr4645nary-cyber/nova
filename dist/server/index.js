@@ -3235,7 +3235,7 @@ if (fs5.existsSync(CLIENT_DIR)) {
     express.static(path5.join(CLIENT_DIR, "assets"), { immutable: true, maxAge: "1y", fallthrough: true })
   );
   app.use(express.static(CLIENT_DIR, { index: false, maxAge: "1h" }));
-  app.get("/*splat", (req, res, next) => {
+  app.get("/{*splat}", (req, res, next) => {
     if (req.path.startsWith("/api/")) {
       next();
       return;
