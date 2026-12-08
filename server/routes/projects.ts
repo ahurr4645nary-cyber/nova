@@ -169,6 +169,45 @@ projectsRouter.delete(
 /** Serves generated project files to the sandboxed preview iframe. */
 export const previewRouter = Router();
 
+const PREVIEW_TOKEN_TTL_MS = 60 * 60 * 1000;
+
+function previewSignature(payload: string): string {
+  return crypto.createHmac('sha256', SECRET_KEY).update(payload).digest('base64url');
+}
+
+/**
+ * The preview iframe is sandboxed without allow-same-origin, so it cannot send the
+ * session cookie. A short-lived signed token scoped to one project and one user is
+ * carried in the URL path instead, which also covers relative asset requests.
+ */
+export function createPreviewToken(projectId: string, userId: string): string {
+  const body = Buffer.from(
+    JSON.stringify({ p: projectId, u: userId, e: Date.now() + PREVIEW_TOKEN_TTL_MS }),
+  ).toString('base64url');
+  return `${body}.${previewSignature(body)}`;
+}
+
+function verifyPreviewToken(token: string): { projectId: string; userId: string } | null {
+  const [body, signature] = token.split('.');
+  if (!body || !signature) return null;
+  const expected = previewSignature(body);
+  const given = Buffer.from(signature);
+  const wanted = Buffer.from(expected);
+  if (given.length !== wanted.length || !crypto.timingSafeEqual(given, wanted)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as {
+      p?: unknown;
+      u?: unknown;
+      e?: unknown;
+    };
+    if (typeof parsed.p !== 'string' || typeof parsed.u !== 'string' || typeof parsed.e !== 'number') return null;
+    if (Date.now() > parsed.e) return null;
+    return { projectId: parsed.p, userId: parsed.u };
+  } catch {
+    return null;
+  }
+}
+
 const MIME: Record<string, string> = {
   html: 'text/html; charset=utf-8',
   htm: 'text/html; charset=utf-8',
@@ -190,8 +229,13 @@ const MIME: Record<string, string> = {
   woff2: 'font/woff2',
 };
 
-previewRouter.get('/:projectId/*splat', asyncRoute(async (req, res) => {
+previewRouter.get('/:token/:projectId/*splat', asyncRoute(async (req, res) => {
   const projectId = String(req.params.projectId);
+  const claims = verifyPreviewToken(String(req.params.token));
+  if (!claims || claims.projectId !== projectId) {
+    res.status(403).type('text/plain').send('This preview link has expired. Reopen the workspace to refresh it.');
+    return;
+  }
   const project = db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId) as
     | { id: string; owner_id: string; preview_path: string }
     | undefined;
@@ -199,14 +243,7 @@ previewRouter.get('/:projectId/*splat', asyncRoute(async (req, res) => {
     res.status(404).type('text/plain').send('Preview not found');
     return;
   }
-  const cookieHeader = req.headers.cookie ?? '';
-  const token = /nova_session=([^;]+)/.exec(cookieHeader)?.[1];
-  if (!token) {
-    res.status(401).type('text/plain').send('Sign in to view this preview');
-    return;
-  }
-  const session = (await import('../auth.js')).sessionUser(decodeURIComponent(token));
-  if (!session || (session.user.id !== project.owner_id && session.user.role === 'user')) {
+  if (project.owner_id !== claims.userId) {
     res.status(403).type('text/plain').send('This preview belongs to another account');
     return;
   }
