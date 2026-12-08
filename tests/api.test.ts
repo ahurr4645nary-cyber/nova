@@ -136,7 +136,7 @@ function startMockProvider(): Promise<string> {
       res.end(JSON.stringify({ error: 'not found' }));
     });
     mock.on('error', reject);
-    mock.listen(0, '127.0.0.1', () => {
+    mock.listen(0, '0.0.0.0', () => {
       const address = mock.address();
       if (!address || typeof address === 'string') {
         reject(new Error('mock provider failed to bind'));
