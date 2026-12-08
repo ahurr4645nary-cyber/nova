@@ -460,8 +460,7 @@ test('only administrators reach admin endpoints and only enabled models are list
   );
 });
 
-test('the second account cannot escalate itself to owner or admin', async () => {
-  const me = await api('/api/auth/me', { cookie: otherCookie });
+test('the second account cannot escalate itself to owner or admin', async () => {  const me = await api('/api/auth/me', { cookie: otherCookie });
   assert.equal(me.status, 200);
   assert.equal(me.json.user.role, 'user');
 
