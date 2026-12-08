@@ -440,6 +440,10 @@ test('only administrators reach admin endpoints and only enabled models are list
   const models = await api('/api/models', { cookie: ownerCookie });
   assert.equal(models.status, 200);
   assert.equal(models.json.models.length, 2);
+  assert.ok(
+    models.json.models.some((model: any) => model.ref === mockModelRef),
+    'the first created model must be offered to users',
+  );
 
   const disabled = await api(`/api/admin/models/${brokenModelRef}`, {
     method: 'PATCH',
