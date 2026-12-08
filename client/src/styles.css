@@ -2345,6 +2345,10 @@ pre {
   flex: 0 0 auto;
 }
 
+.auth-card-top {
+  display: none;
+}
+
 .auth-hero-foot {
   font-size: 11.5px;
   color: var(--text-faint);
@@ -2483,6 +2487,12 @@ pre {
 
   .auth-hero {
     display: none;
+  }
+
+  .auth-card-top {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 10px;
   }
 
   .auth-panel {
