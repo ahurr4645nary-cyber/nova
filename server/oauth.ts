@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
-import type { Request, Response, Router } from 'express';
+import type { Request } from 'express';
 import { Router as createRouter } from 'express';
 import { OAUTH_ENV, SESSION_TTL_MS } from './env.js';
 import { db } from './db.js';
-import { createSession, findUserByEmail, registerUser, sessionCookie, sessionUser, SESSION_COOKIE_NAME } from './auth.js';
+import { createSession, findUserByEmail, registerUser, sessionCookie, sessionUser } from './auth.js';
 import { newId, randomToken } from './crypto.js';
 import { clientIp, fail, nowIso, rateLimit } from './util.js';
 import { getSetting } from './db.js';
@@ -33,7 +33,7 @@ function baseUrl(req: Request): string {
   return `${proto}://${host}`;
 }
 
-async function readJson<T>(response: Response | globalThis.Response): Promise<T> {
+async function readJson<T>(response: globalThis.Response): Promise<T> {
   const text = await response.text();
   try {
     return JSON.parse(text) as T;
