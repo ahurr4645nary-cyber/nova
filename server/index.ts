@@ -75,7 +75,9 @@ if (fs.existsSync(CLIENT_DIR)) {
     express.static(path.join(CLIENT_DIR, 'assets'), { immutable: true, maxAge: '1y', fallthrough: true }),
   );
   app.use(express.static(CLIENT_DIR, { index: false, maxAge: '1h' }));
-  app.get('/*splat', (req, res, next) => {
+  // Express 5 wildcard: '/{*splat}' matches the root path as well as nested routes,
+  // so a hard refresh on any client route returns the SPA shell.
+  app.get('/{*splat}', (req, res, next) => {
     if (req.path.startsWith('/api/')) {
       next();
       return;
