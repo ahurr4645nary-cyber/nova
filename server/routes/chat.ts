@@ -1,0 +1,451 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import fs from 'node:fs';
+import path from 'node:path';
+import { db, logError, getSetting } from '../db.js';
+import { requireAuth } from '../auth.js';
+import { asyncRoute, fail, nowIso, rateLimit, estimateTokens, clamp } from '../util.js';
+import { buildPrompt, listEnabledModels, resolveModel } from '../context.js';
+import { streamCompletion, ProviderError } from '../ai.js';
+import { applyFileBlocks, extractFileBlocks, requireProject } from '../projectFiles.js';
+import { UPLOAD_DIR, LIMITS } from '../env.js';
+import { newId } from '../crypto.js';
+
+export const chatRouter = Router();
+
+chatRouter.use(requireAuth);
+
+interface ConversationRow {
+  id: string;
+  owner_id: string;
+  project_id: string | null;
+  title: string;
+  model_ref: string | null;
+  created_at: string;
+  updated_at: string;
+  last_message_at: string | null;
+}
+
+interface MessageRow {
+  id: string;
+  conversation_id: string;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  model_ref: string | null;
+  status: string;
+  error: string | null;
+  client_request_id: string | null;
+  created_at: string;
+}
+
+function ownedConversation(id: string, userId: string): ConversationRow {
+  const row = db.prepare('SELECT * FROM conversations WHERE id = ? AND owner_id = ?').get(id, userId) as ConversationRow | undefined;
+  if (!row) fail(404, 'Conversation not found', 'conversation_not_found');
+  return row;
+}
+
+function messageList(conversationId: string, limit: number, before?: string): MessageRow[] {
+  const rows = before
+    ? (db
+        .prepare(
+          `SELECT * FROM messages WHERE conversation_id = ? AND created_at < ? ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+        )
+        .all(conversationId, before, limit) as MessageRow[])
+    : (db
+        .prepare(`SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+        .all(conversationId, limit) as MessageRow[]);
+  return rows.reverse();
+}
+
+chatRouter.get(
+  '/conversations',
+  asyncRoute(async (req, res) => {
+    const limit = clamp(Number(req.query.limit ?? 30), 1, 100);
+    const offset = Math.max(0, Number(req.query.offset ?? 0) || 0);
+    const search = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const rows = search
+      ? db
+          .prepare(
+            `SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
+             FROM conversations c WHERE c.owner_id = ? AND c.title LIKE ?
+             ORDER BY COALESCE(c.last_message_at, c.updated_at) DESC LIMIT ? OFFSET ?`,
+          )
+          .all(req.user!.id, `%${search}%`, limit, offset)
+      : db
+          .prepare(
+            `SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
+             FROM conversations c WHERE c.owner_id = ?
+             ORDER BY COALESCE(c.last_message_at, c.updated_at) DESC LIMIT ? OFFSET ?`,
+          )
+          .all(req.user!.id, limit, offset);
+    const total = (
+      db.prepare('SELECT COUNT(*) AS n FROM conversations WHERE owner_id = ?').get(req.user!.id) as { n: number }
+    ).n;
+    res.json({ conversations: rows, total, limit, offset });
+  }),
+);
+
+const createConversationSchema = z.object({
+  title: z.string().max(200).optional(),
+  projectId: z.string().max(64).nullable().optional(),
+  modelRef: z.string().max(64).nullable().optional(),
+});
+
+chatRouter.post(
+  '/conversations',
+  asyncRoute(async (req, res) => {
+    const parsed = createConversationSchema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, 'Invalid conversation payload', 'invalid_input');
+    if (parsed.data.projectId) requireProject(parsed.data.projectId, req.user!.id);
+    const id = newId('cnv');
+    const now = nowIso();
+    db.prepare(
+      `INSERT INTO conversations (id, owner_id, project_id, title, model_ref, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(id, req.user!.id, parsed.data.projectId ?? null, parsed.data.title?.trim() || 'New conversation', parsed.data.modelRef ?? null, now, now);
+    res.status(201).json({ conversation: ownedConversation(id, req.user!.id) });
+  }),
+);
+
+chatRouter.get(
+  '/conversations/:id',
+  asyncRoute(async (req, res) => {
+    const conversation = ownedConversation(req.params.id, req.user!.id);
+    const limit = clamp(Number(req.query.limit ?? 200), 1, 500);
+    const before = typeof req.query.before === 'string' ? req.query.before : undefined;
+    const messages = messageList(conversation.id, limit, before);
+    const project = conversation.project_id ? requireProject(conversation.project_id, req.user!.id) : null;
+    res.json({ conversation, messages, project, hasMore: messages.length === limit });
+  }),
+);
+
+chatRouter.patch(
+  '/conversations/:id',
+  asyncRoute(async (req, res) => {
+    const conversation = ownedConversation(req.params.id, req.user!.id);
+    const schema = z.object({
+      title: z.string().min(1).max(200).optional(),
+      projectId: z.string().max(64).nullable().optional(),
+      modelRef: z.string().max(64).nullable().optional(),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, 'Invalid conversation update', 'invalid_input');
+    if (parsed.data.projectId) requireProject(parsed.data.projectId, req.user!.id);
+    db.prepare(
+      `UPDATE conversations SET title = ?, project_id = ?, model_ref = ?, updated_at = ? WHERE id = ? AND owner_id = ?`,
+    ).run(
+      parsed.data.title?.trim() || conversation.title,
+      parsed.data.projectId === undefined ? conversation.project_id : parsed.data.projectId,
+      parsed.data.modelRef === undefined ? conversation.model_ref : parsed.data.modelRef,
+      nowIso(),
+      conversation.id,
+      req.user!.id,
+    );
+    res.json({ conversation: ownedConversation(conversation.id, req.user!.id) });
+  }),
+);
+
+chatRouter.delete(
+  '/conversations/:id',
+  asyncRoute(async (req, res) => {
+    const conversation = ownedConversation(req.params.id, req.user!.id);
+    db.prepare('DELETE FROM conversations WHERE id = ? AND owner_id = ?').run(conversation.id, req.user!.id);
+    res.json({ ok: true });
+  }),
+);
+
+chatRouter.get(
+  '/models',
+  asyncRoute(async (_req, res) => {
+    res.json({ models: listEnabledModels() });
+  }),
+);
+
+const attachmentSchema = z.object({ uploadId: z.string().min(3).max(64) });
+
+const sendSchema = z.object({
+  conversationId: z.string().min(3).max(64).optional().nullable(),
+  projectId: z.string().max(64).optional().nullable(),
+  modelRef: z.string().max(64).optional().nullable(),
+  content: z.string().max(60_000).default(''),
+  clientRequestId: z.string().min(8).max(120),
+  retry: z.boolean().optional(),
+  attachments: z.array(attachmentSchema).max(8).optional(),
+});
+
+interface Attachment {
+  id: string;
+  filename: string;
+  mime: string;
+  size: number;
+  kind: string;
+  stored_name: string;
+}
+
+const TEXT_KINDS = new Set(['code', 'document']);
+
+function attachmentContext(ownerId: string, ids: string[]): { text: string; ids: string[] } {
+  if (ids.length === 0) return { text: '', ids: [] };
+  const placeholders = ids.map(() => '?').join(',');
+  const rows = db
+    .prepare(`SELECT * FROM uploads WHERE owner_id = ? AND id IN (${placeholders})`)
+    .all(ownerId, ...ids) as Attachment[];
+  const parts: string[] = [];
+  let budget = 16_000;
+  for (const row of rows) {
+    if (TEXT_KINDS.has(row.kind) && budget > 0) {
+      try {
+        const raw = fs.readFileSync(path.join(UPLOAD_DIR, row.stored_name), 'utf8');
+        const body = raw.slice(0, budget);
+        budget -= body.length;
+        parts.push(`Attached file ${row.filename}:\n\`\`\`\n${body}\n\`\`\``);
+      } catch {
+        parts.push(`Attached file ${row.filename} (could not be read).`);
+      }
+    } else {
+      parts.push(`Attached ${row.kind} file: ${row.filename} (${row.mime}, ${row.size} bytes).`);
+    }
+  }
+  return { text: parts.join('\n\n'), ids: rows.map((row) => row.id) };
+}
+
+/**
+ * Sends a message and streams the assistant reply as Server-Sent Events.
+ *
+ * Guarantees:
+ *  - the conversation always exists and belongs to the caller before any message is stored;
+ *  - the user message is persisted in a single transaction with the conversation touch;
+ *  - a repeated clientRequestId never stores the user message twice (idempotency index);
+ *  - provider failures keep the user message and record an error row that can be retried.
+ */
+chatRouter.post(
+  '/chat/send',
+  asyncRoute(async (req, res) => {
+    const user = req.user!;
+    rateLimit(`chat:${user.id}`, 40, 60_000);
+    const parsed = sendSchema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, parsed.error.issues[0]?.message ?? 'Invalid message payload', 'invalid_input');
+    const body = parsed.data;
+    if (!body.content.trim() && (body.attachments?.length ?? 0) === 0) fail(400, 'Message content is required', 'empty_message');
+
+    let conversation: ConversationRow;
+    if (body.conversationId) {
+      conversation = ownedConversation(body.conversationId, user.id);
+    } else {
+      if (body.projectId) requireProject(body.projectId, user.id);
+      const id = newId('cnv');
+      const now = nowIso();
+      db.prepare(
+        `INSERT INTO conversations (id, owner_id, project_id, title, model_ref, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(id, user.id, body.projectId ?? null, 'New conversation', body.modelRef ?? null, now, now);
+      conversation = ownedConversation(id, user.id);
+    }
+
+    let model;
+    try {
+      model = resolveModel(body.modelRef ?? conversation.model_ref);
+    } catch (err) {
+      const status = (err as { status?: number }).status ?? 409;
+      const code = (err as { code?: string }).code ?? 'model_unavailable';
+      fail(status, (err as Error).message, code);
+    }
+
+    const attachments = attachmentContext(user.id, (body.attachments ?? []).map((a) => a.uploadId));
+    const promptText = attachments.text ? `${body.content}\n\n${attachments.text}`.trim() : body.content.trim();
+
+    const existing = db
+      .prepare('SELECT * FROM messages WHERE conversation_id = ? AND client_request_id = ?')
+      .get(conversation.id, body.clientRequestId) as MessageRow | undefined;
+    if (existing && !body.retry) {
+      res.json({ duplicate: true, conversationId: conversation.id, userMessage: existing });
+      return;
+    }
+
+    const now = nowIso();
+    let userMessageId = existing?.id ?? '';
+    const persistUserMessage = db.transaction(() => {
+      if (!existing) {
+        const id = newId('msg');
+        db.prepare(
+          `INSERT INTO messages (id, conversation_id, role, content, model_ref, status, client_request_id, tokens_in, created_at)
+           VALUES (?, ?, 'user', ?, ?, 'complete', ?, ?, ?)`,
+        ).run(id, conversation.id, promptText, model.modelRowId, body.clientRequestId, estimateTokens(promptText), now);
+        userMessageId = id;
+        for (const uploadId of attachments.ids) {
+          db.prepare('UPDATE uploads SET conversation_id = ? WHERE id = ? AND owner_id = ?').run(conversation.id, uploadId, user.id);
+        }
+        const title = conversation.title === 'New conversation' || !conversation.title.trim()
+          ? promptText.replace(/\s+/g, ' ').slice(0, 70) || 'New conversation'
+          : conversation.title;
+        db.prepare(
+          `UPDATE conversations SET title = ?, updated_at = ?, last_message_at = ?, model_ref = ? WHERE id = ? AND owner_id = ?`,
+        ).run(title, now, now, model.modelRowId, conversation.id, user.id);
+      } else {
+        db.prepare('UPDATE conversations SET updated_at = ?, last_message_at = ?, model_ref = ? WHERE id = ? AND owner_id = ?').run(
+          now,
+          now,
+          model.modelRowId,
+          conversation.id,
+          user.id,
+        );
+      }
+    });
+    persistUserMessage();
+
+    // Re-verify the conversation still exists and belongs to the user before generating.
+    const verified = ownedConversation(conversation.id, user.id);
+
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const sendEvent = (event: string, data: unknown) => {
+      if (res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const controller = new AbortController();
+    let clientGone = false;
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        clientGone = true;
+        controller.abort();
+      }
+    });
+
+    sendEvent('start', {
+      conversationId: verified.id,
+      userMessageId,
+      model: { ref: model.modelRowId, id: model.modelId, name: model.displayName, provider: model.providerName },
+    });
+
+    let assistantText = '';
+    let failed = false;
+    let failureMessage = '';
+    try {
+      const messages = buildPrompt(verified.id, model, promptText);
+      for await (const chunk of streamCompletion(model.provider, {
+        model: model.modelId,
+        messages,
+        maxOutput: model.maxOutput,
+        temperature: Number(getSetting('temperature', '0.7')) || 0.7,
+        signal: controller.signal,
+      })) {
+        assistantText += chunk;
+        sendEvent('delta', { text: chunk });
+      }
+    } catch (err) {
+      if (controller.signal.aborted && clientGone) {
+        // Client pressed stop or disconnected: keep partial text, do not log as a failure.
+      } else {
+        failed = true;
+        failureMessage =
+          err instanceof ProviderError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : 'The AI provider request failed.';
+        logError('chat.provider', failureMessage, { provider: model.providerName, model: model.modelId }, user.id);
+      }
+    }
+
+    const finalText = assistantText.trim();
+    const finishedAt = nowIso();
+    let assistantMessageId: string | null = null;
+    try {
+      const finish = db.transaction(() => {
+        if (finalText) {
+          assistantMessageId = newId('msg');
+          db.prepare(
+            `INSERT INTO messages (id, conversation_id, role, content, model_ref, provider_id, status, error, tokens_in, tokens_out, created_at)
+             VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, 0, ?, ?)`,
+          ).run(
+            assistantMessageId,
+            verified.id,
+            assistantText,
+            model.modelRowId,
+            model.providerId,
+            failed ? 'error' : 'complete',
+            failed ? failureMessage : null,
+            estimateTokens(assistantText),
+            finishedAt,
+          );
+        }
+        db.prepare('UPDATE conversations SET updated_at = ?, last_message_at = ? WHERE id = ? AND owner_id = ?').run(
+          finishedAt,
+          finishedAt,
+          verified.id,
+          user.id,
+        );
+        db.prepare(
+          `INSERT INTO usage_events (id, user_id, provider_id, model_ref, conversation_id, kind, tokens_in, tokens_out, ok, error, created_at)
+           VALUES (?, ?, ?, ?, ?, 'chat', ?, ?, ?, ?, ?)`,
+        ).run(
+          newId('use'),
+          user.id,
+          model.providerId,
+          model.modelRowId,
+          verified.id,
+          estimateTokens(promptText),
+          estimateTokens(assistantText),
+          failed ? 0 : 1,
+          failed ? failureMessage : null,
+          finishedAt,
+        );
+      });
+      finish();
+    } catch (err) {
+      logError('chat.persist', err instanceof Error ? err.message : String(err), null, user.id);
+      sendEvent('error', { message: 'The reply could not be saved. Please retry.', code: 'persist_failed' });
+      res.end();
+      return;
+    }
+
+    let appliedFiles: string[] = [];
+    if (!failed && finalText && verified.project_id) {
+      try {
+        const blocks = extractFileBlocks(assistantText);
+        if (blocks.length > 0) appliedFiles = applyFileBlocks(verified.project_id, blocks);
+      } catch (err) {
+        logError('chat.apply_files', err instanceof Error ? err.message : String(err), null, user.id);
+      }
+    }
+
+    if (appliedFiles.length > 0) sendEvent('files', { applied: appliedFiles });
+
+    if (failed) {
+      sendEvent('error', { message: failureMessage, code: 'provider_error', retryable: true });
+    } else {
+      sendEvent('done', {
+        conversationId: verified.id,
+        messageId: assistantMessageId,
+        stopped: clientGone,
+        appliedFiles,
+      });
+    }
+    res.end();
+  }),
+);
+
+chatRouter.get(
+  '/usage/summary',
+  asyncRoute(async (req, res) => {
+    const isAdmin = req.user!.role === 'owner' || req.user!.role === 'admin';
+    const scope = isAdmin ? '' : 'AND user_id = ?';
+    const params = isAdmin ? [] : [req.user!.id];
+    const rows = db
+      .prepare(
+        `SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS requests,
+                COALESCE(SUM(tokens_in), 0) AS tokens_in, COALESCE(SUM(tokens_out), 0) AS tokens_out,
+                COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS failures
+         FROM usage_events WHERE created_at >= ? ${scope}
+         GROUP BY day ORDER BY day DESC LIMIT 30`,
+      )
+      .all(new Date(Date.now() - 30 * 86400000).toISOString(), ...params);
+    res.json({ days: rows, limits: { maxUploadBytes: LIMITS.maxUploadBytes } });
+  }),
+);
