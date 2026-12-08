@@ -483,7 +483,11 @@ test('a project preview is served through a signed token scoped to its owner', a
   assert.equal(tampered.status, 403, 'a tampered token must be rejected');
 
   const anonymous = await fetch(`${BASE}/api/preview/${projectId}/index.html`);
-  assert.equal(anonymous.status, 403, 'the preview must not be reachable without a token');
+  assert.ok(
+    anonymous.status === 401 || anonymous.status === 403,
+    `the preview must not be served without a valid token (got ${anonymous.status})`,
+  );
+  assert.ok(!(await anonymous.text()).includes('<html'), 'no preview markup may leak without a token');
 
   const foreign = await api(`/api/projects/${projectId}/preview-token`, { cookie: otherCookie });
   assert.equal(foreign.status, 404, 'another account must not obtain a preview token');
