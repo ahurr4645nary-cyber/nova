@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, ApiError } from './api';
 import { AdminPanel } from './AdminPanel';
-import { AuthScreen } from './AuthScreen';
 import { ChatPanel } from './ChatPanel';
 import { I18nProvider, readStoredLocale, useI18n, type Locale } from './i18n';
 import { ProjectsPanel } from './ProjectsPanel';
