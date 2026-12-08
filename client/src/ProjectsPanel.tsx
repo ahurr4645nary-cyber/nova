@@ -33,7 +33,7 @@ interface ImportJob {
 }
 
 export function ProjectsPanel({ projects, total, loading, onRefresh, onOpen, selectedId }: Props) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const toast = useToast();
 
   const [templates, setTemplates] = useState<ProjectTemplate[]>([]);
@@ -226,7 +226,7 @@ export function ProjectsPanel({ projects, total, loading, onRefresh, onOpen, sel
                 </button>
                 <footer className="project-footer">
                   <span className="badge">{project.template}</span>
-                  <span className="muted small">{relativeTime(project.updated_at)}</span>
+                  <span className="muted small">{relativeTime(project.updated_at, locale)}</span>
                   <ConfirmButton
                     className="icon-btn sm"
                     label={t('common.delete')}
@@ -272,7 +272,7 @@ export function ProjectsPanel({ projects, total, loading, onRefresh, onOpen, sel
         </div>
       </Modal>
 
-      <Modal open={githubOpen} onClose={() => setGithubOpen(false)} title={t('projects.importGithub')} wide>
+      <Modal open={githubOpen} onClose={() => setGithubOpen(false)} title={t('projects.importGithub')} width={760}>
         {!githubStatus ? (
           <div className="center-panel">
             <Spinner />
