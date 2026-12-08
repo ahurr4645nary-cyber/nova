@@ -3219,6 +3219,7 @@ app.get("/api/bootstrap", (req, res) => {
     user: req.user
   });
 });
+app.use("/api/preview", previewRouter);
 app.use("/api/auth", authRouter);
 app.use("/api", oauthRouter);
 app.use("/api", chatRouter);
