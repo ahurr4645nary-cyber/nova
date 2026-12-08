@@ -1,0 +1,3277 @@
+var __defProp = Object.defineProperty;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __esm = (fn, res) => function __init() {
+  return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+};
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
+
+// server/env.ts
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+function loadAppSecret() {
+  if (process.env.APP_SECRET && process.env.APP_SECRET.length >= 16) return process.env.APP_SECRET;
+  const secretFile = path.join(DATA_DIR, "app-secret.key");
+  try {
+    if (fs.existsSync(secretFile)) {
+      const existing = fs.readFileSync(secretFile, "utf8").trim();
+      if (existing.length >= 32) return existing;
+    }
+  } catch {
+  }
+  const generated = crypto.randomBytes(48).toString("base64url");
+  fs.writeFileSync(secretFile, generated, { mode: 384 });
+  return generated;
+}
+var DATA_DIR, UPLOAD_DIR, DB_FILE, CLIENT_DIR, PORT, NODE_ENV, IS_PROD, APP_SECRET, SECRET_KEY, SESSION_COOKIE, SESSION_TTL_MS, OAUTH_ENV, LIMITS;
+var init_env = __esm({
+  "server/env.ts"() {
+    "use strict";
+    DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), "data");
+    UPLOAD_DIR = path.join(DATA_DIR, "uploads");
+    DB_FILE = process.env.DB_FILE ? path.resolve(process.env.DB_FILE) : path.join(DATA_DIR, "nova.db");
+    CLIENT_DIR = process.env.CLIENT_DIR ? path.resolve(process.env.CLIENT_DIR) : path.resolve(process.cwd(), "client/dist");
+    PORT = Number(process.env.PORT || 8787);
+    NODE_ENV = process.env.NODE_ENV || "development";
+    IS_PROD = NODE_ENV === "production";
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+    APP_SECRET = loadAppSecret();
+    SECRET_KEY = crypto.scryptSync(APP_SECRET, "nova-ai-studio-secret-v1", 32);
+    SESSION_COOKIE = "nova_session";
+    SESSION_TTL_MS = 1e3 * 60 * 60 * 24 * 30;
+    OAUTH_ENV = {
+      google: {
+        clientId: process.env.GOOGLE_CLIENT_ID || "",
+        clientSecret: process.env.GOOGLE_CLIENT_SECRET || ""
+      },
+      github: {
+        clientId: process.env.GITHUB_CLIENT_ID || "",
+        clientSecret: process.env.GITHUB_CLIENT_SECRET || ""
+      },
+      microsoft: {
+        clientId: process.env.MICROSOFT_CLIENT_ID || "",
+        clientSecret: process.env.MICROSOFT_CLIENT_SECRET || ""
+      },
+      apple: {
+        clientId: process.env.APPLE_CLIENT_ID || "",
+        clientSecret: process.env.APPLE_CLIENT_SECRET || ""
+      }
+    };
+    LIMITS = {
+      maxUploadBytes: Number(process.env.MAX_UPLOAD_BYTES || 25 * 1024 * 1024),
+      maxProjectFileBytes: 1024 * 1024,
+      maxGithubFiles: 2e3,
+      maxGithubFileBytes: 512 * 1024,
+      maxGithubRepoBytes: 40 * 1024 * 1024
+    };
+  }
+});
+
+// server/db.ts
+import Database from "better-sqlite3";
+function migrate() {
+  const current = db.pragma("user_version", { simple: true });
+  for (let version = current; version < MIGRATIONS.length; version += 1) {
+    const run = db.transaction(() => {
+      MIGRATIONS[version](db);
+      db.pragma(`user_version = ${version + 1}`);
+    });
+    run();
+  }
+  seedSettings();
+}
+function seedSettings() {
+  const insert = db.prepare("INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)");
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const tx = db.transaction(() => {
+    for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) insert.run(key, value, now);
+  });
+  tx();
+}
+function getSetting(key, fallback = "") {
+  const row = db.prepare("SELECT value FROM app_settings WHERE key = ?").get(key);
+  return row ? row.value : fallback;
+}
+function setSetting(key, value) {
+  db.prepare(
+    "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
+  ).run(key, value, (/* @__PURE__ */ new Date()).toISOString());
+}
+function publicSettings() {
+  return {
+    platformName: getSetting("platform_name", "NOVA AI STUDIO 2.0"),
+    logoUrl: getSetting("platform_logo_url", ""),
+    defaultTheme: getSetting("default_theme", "dark"),
+    registrationEnabled: getSetting("registration_enabled", "true") === "true",
+    maxUploadMb: Number(getSetting("max_upload_mb", "25")),
+    version: "2.0.0",
+    env: IS_PROD ? "production" : "development"
+  };
+}
+function logError(scope, message, meta, userId) {
+  try {
+    db.prepare("INSERT INTO error_logs (id, level, scope, message, meta, user_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      `err_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+      "error",
+      scope,
+      message.slice(0, 2e3),
+      meta ? JSON.stringify(meta).slice(0, 4e3) : null,
+      userId ?? null,
+      (/* @__PURE__ */ new Date()).toISOString()
+    );
+  } catch (err) {
+    console.error("[nova] failed to persist error log", err);
+  }
+}
+var db, MIGRATIONS, DEFAULT_SETTINGS;
+var init_db = __esm({
+  "server/db.ts"() {
+    "use strict";
+    init_env();
+    db = new Database(DB_FILE);
+    db.pragma("journal_mode = WAL");
+    db.pragma("foreign_keys = ON");
+    db.pragma("busy_timeout = 5000");
+    MIGRATIONS = [
+      (d) => {
+        d.exec(`
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        password_hash TEXT,
+        avatar_url TEXT,
+        role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('owner','admin','user')),
+        locale TEXT NOT NULL DEFAULT 'en' CHECK (locale IN ('en','ar')),
+        theme TEXT NOT NULL DEFAULT 'dark' CHECK (theme IN ('dark','light')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      -- Database-level guarantee: at most one initial owner can ever exist.
+      CREATE UNIQUE INDEX IF NOT EXISTS users_single_owner ON users(role) WHERE role = 'owner';
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        user_agent TEXT
+      );
+      CREATE INDEX IF NOT EXISTS sessions_user_idx ON sessions(user_id);
+
+      CREATE TABLE IF NOT EXISTS oauth_accounts (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        provider_user_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (provider, provider_user_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        template TEXT NOT NULL DEFAULT 'blank',
+        preview_path TEXT NOT NULL DEFAULT 'index.html',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS projects_owner_idx ON projects(owner_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS project_files (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        content TEXT NOT NULL DEFAULT '',
+        is_binary INTEGER NOT NULL DEFAULT 0,
+        size INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        UNIQUE (project_id, path)
+      );
+      CREATE INDEX IF NOT EXISTS project_files_project_idx ON project_files(project_id, path);
+
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+        title TEXT NOT NULL DEFAULT 'New conversation',
+        model_ref TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_message_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS conversations_owner_idx ON conversations(owner_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK (role IN ('user','assistant','system')),
+        content TEXT NOT NULL DEFAULT '',
+        model_ref TEXT,
+        provider_id TEXT,
+        status TEXT NOT NULL DEFAULT 'complete' CHECK (status IN ('complete','error','streaming')),
+        error TEXT,
+        client_request_id TEXT,
+        tokens_in INTEGER NOT NULL DEFAULT 0,
+        tokens_out INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS messages_conversation_idx ON messages(conversation_id, created_at, rowid);
+      -- Idempotency: one stored user message per client request id per conversation.
+      CREATE UNIQUE INDEX IF NOT EXISTS messages_idempotency
+        ON messages(conversation_id, client_request_id) WHERE client_request_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS ai_providers (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('openai','openai_compatible','anthropic','gemini')),
+        name TEXT NOT NULL,
+        base_url TEXT,
+        api_key_enc TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ai_models (
+        id TEXT PRIMARY KEY,
+        provider_id TEXT NOT NULL REFERENCES ai_providers(id) ON DELETE CASCADE,
+        model_id TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        context_window INTEGER NOT NULL DEFAULT 16000,
+        max_output INTEGER NOT NULL DEFAULT 4096,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        UNIQUE (provider_id, model_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS github_connections (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        login TEXT NOT NULL,
+        access_token_enc TEXT NOT NULL,
+        scope TEXT,
+        connected_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS uploads (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+        conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+        filename TEXT NOT NULL,
+        stored_name TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('image','video','audio','document','code','archive','other')),
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS uploads_owner_idx ON uploads(owner_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS usage_events (
+        id TEXT PRIMARY KEY,
+        user_id TEXT,
+        provider_id TEXT,
+        model_ref TEXT,
+        conversation_id TEXT,
+        kind TEXT NOT NULL,
+        tokens_in INTEGER NOT NULL DEFAULT 0,
+        tokens_out INTEGER NOT NULL DEFAULT 0,
+        ok INTEGER NOT NULL DEFAULT 1,
+        error TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS usage_events_created_idx ON usage_events(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS error_logs (
+        id TEXT PRIMARY KEY,
+        level TEXT NOT NULL DEFAULT 'error',
+        scope TEXT NOT NULL,
+        message TEXT NOT NULL,
+        meta TEXT,
+        user_id TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS error_logs_created_idx ON error_logs(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS import_jobs (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('queued','running','complete','error')),
+        progress INTEGER NOT NULL DEFAULT 0,
+        total INTEGER NOT NULL DEFAULT 0,
+        message TEXT,
+        project_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+      }
+    ];
+    DEFAULT_SETTINGS = {
+      platform_name: "NOVA AI STUDIO 2.0",
+      platform_logo_url: "",
+      default_theme: "dark",
+      registration_enabled: "true",
+      max_upload_mb: "25",
+      system_prompt: "You are NOVA, an expert full-stack software engineer embedded in NOVA AI STUDIO 2.0. You help users design, build, debug and explain complete web applications. Answer in the language the user writes in (English, Modern Standard Arabic or Egyptian Arabic). When you create or change project files, output every changed file as a fenced block whose info string is exactly: ```file path=<relative/path> \u2014 followed by the complete file content. Only include files you actually changed, use relative paths, and never invent test or deployment results."
+    };
+    migrate();
+  }
+});
+
+// server/crypto.ts
+import crypto2 from "node:crypto";
+function hashPassword(password) {
+  const salt = crypto2.randomBytes(16);
+  const derived = crypto2.scryptSync(password, salt, 64, SCRYPT_PARAMS);
+  return `scrypt$${SCRYPT_PARAMS.N}$${SCRYPT_PARAMS.r}$${SCRYPT_PARAMS.p}$${salt.toString("base64")}$${derived.toString("base64")}`;
+}
+function verifyPassword(password, stored) {
+  if (!stored) return false;
+  const parts = stored.split("$");
+  if (parts.length !== 6 || parts[0] !== "scrypt") return false;
+  const [, n, r, p, saltB64, hashB64] = parts;
+  const salt = Buffer.from(saltB64, "base64");
+  const expected = Buffer.from(hashB64, "base64");
+  try {
+    const derived = crypto2.scryptSync(password, salt, expected.length, {
+      N: Number(n),
+      r: Number(r),
+      p: Number(p),
+      maxmem: 64 * 1024 * 1024
+    });
+    return derived.length === expected.length && crypto2.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+function randomToken(bytes = 32) {
+  return crypto2.randomBytes(bytes).toString("base64url");
+}
+function sha256(value) {
+  return crypto2.createHash("sha256").update(value).digest("hex");
+}
+function newId(prefix) {
+  return `${prefix}_${crypto2.randomBytes(12).toString("hex")}`;
+}
+function encryptSecret(plaintext) {
+  const iv = crypto2.randomBytes(12);
+  const cipher = crypto2.createCipheriv("aes-256-gcm", SECRET_KEY, iv);
+  const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1.${iv.toString("base64")}.${tag.toString("base64")}.${ciphertext.toString("base64")}`;
+}
+function decryptSecret(payload) {
+  if (!payload) return null;
+  const parts = payload.split(".");
+  if (parts.length !== 4 || parts[0] !== "v1") return null;
+  try {
+    const iv = Buffer.from(parts[1], "base64");
+    const tag = Buffer.from(parts[2], "base64");
+    const ciphertext = Buffer.from(parts[3], "base64");
+    const decipher = crypto2.createDecipheriv("aes-256-gcm", SECRET_KEY, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+  } catch {
+    return null;
+  }
+}
+function maskSecret(secret) {
+  if (!secret) return null;
+  if (secret.length <= 8) return "\u2022\u2022\u2022\u2022";
+  return `${secret.slice(0, 4)}\u2022\u2022\u2022\u2022${secret.slice(-4)}`;
+}
+var SCRYPT_PARAMS;
+var init_crypto = __esm({
+  "server/crypto.ts"() {
+    "use strict";
+    init_env();
+    SCRYPT_PARAMS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+  }
+});
+
+// server/auth.ts
+var auth_exports = {};
+__export(auth_exports, {
+  attachUser: () => attachUser,
+  authenticate: () => authenticate,
+  clearSessionCookie: () => clearSessionCookie,
+  countUsers: () => countUsers,
+  createSession: () => createSession,
+  destroySession: () => destroySession,
+  findUserByEmail: () => findUserByEmail,
+  findUserById: () => findUserById,
+  findUserByUsername: () => findUserByUsername,
+  isAdmin: () => isAdmin,
+  registerUser: () => registerUser,
+  requireAdmin: () => requireAdmin,
+  requireAuth: () => requireAuth,
+  sessionCookie: () => sessionCookie,
+  sessionUser: () => sessionUser,
+  updatePassword: () => updatePassword,
+  verifyUserPassword: () => verifyUserPassword
+});
+function findUserById(id) {
+  return db.prepare(`SELECT ${USER_COLUMNS} FROM users WHERE id = ?`).get(id);
+}
+function findUserByEmail(email) {
+  return db.prepare(`SELECT ${USER_COLUMNS}, password_hash FROM users WHERE email = ? COLLATE NOCASE`).get(email);
+}
+function findUserByUsername(username) {
+  return db.prepare(`SELECT ${USER_COLUMNS}, password_hash FROM users WHERE username = ? COLLATE NOCASE`).get(username);
+}
+function countUsers() {
+  return db.prepare("SELECT COUNT(*) AS c FROM users").get().c;
+}
+function registerUser(input) {
+  const email = input.email.trim().toLowerCase();
+  const username = input.username.trim();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return { ok: false, code: "invalid_input", message: "Enter a valid email address" };
+  if (username.length < 3 || username.length > 32) return { ok: false, code: "invalid_input", message: "Username must be 3-32 characters" };
+  if (!/^[a-zA-Z0-9_.-]+$/.test(username)) return { ok: false, code: "invalid_input", message: "Username may only contain letters, numbers, dot, dash and underscore" };
+  if (input.password.length < 8) return { ok: false, code: "weak_password", message: "Password must be at least 8 characters" };
+  const passwordHash = hashPassword(input.password);
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  try {
+    const tx = db.transaction(() => {
+      const existingEmail = db.prepare("SELECT id FROM users WHERE email = ? COLLATE NOCASE").get(email);
+      if (existingEmail) return { ok: false, code: "email_taken", message: "An account with this email already exists" };
+      const existingUsername = db.prepare("SELECT id FROM users WHERE username = ? COLLATE NOCASE").get(username);
+      if (existingUsername) return { ok: false, code: "username_taken", message: "This username is already taken" };
+      const userCount = db.prepare("SELECT COUNT(*) AS c FROM users").get().c;
+      const role = userCount === 0 ? "owner" : "user";
+      const id = newId("usr");
+      db.prepare(
+        "INSERT INTO users (id, email, username, password_hash, role, locale, theme, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      ).run(id, email, username, passwordHash, role, input.locale ?? "en", "dark", now, now);
+      const user = findUserById(id);
+      if (!user) throw new Error("user creation failed");
+      return { ok: true, user, isFirstOwner: role === "owner" };
+    });
+    return tx.immediate();
+  } catch (err) {
+    logError("auth.register", err instanceof Error ? err.message : String(err));
+    if (err instanceof Error && /UNIQUE constraint failed: users.role|users_single_owner/.test(err.message)) {
+      return { ok: false, code: "email_taken", message: "Registration conflict, please retry" };
+    }
+    throw err;
+  }
+}
+function authenticate(emailOrUsername, password) {
+  const identifier = emailOrUsername.trim();
+  const record = identifier.includes("@") ? findUserByEmail(identifier) : findUserByUsername(identifier);
+  if (!record) return null;
+  if (!verifyPassword(password, record.password_hash)) return null;
+  const { password_hash: _ignored, ...user } = record;
+  void _ignored;
+  return user;
+}
+function createSession(userId, userAgent) {
+  const token = randomToken(32);
+  const id = newId("ses");
+  const now = /* @__PURE__ */ new Date();
+  const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
+  db.prepare("INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at, user_agent) VALUES (?, ?, ?, ?, ?, ?)").run(
+    id,
+    userId,
+    sha256(token),
+    now.toISOString(),
+    expiresAt,
+    userAgent?.slice(0, 300) ?? null
+  );
+  return { token, expiresAt };
+}
+function destroySession(token) {
+  db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(sha256(token));
+}
+function sessionUser(token) {
+  if (!token) return null;
+  const row = db.prepare(
+    `SELECT s.id AS session_id, s.expires_at, ${USER_COLUMNS.split(", ").map((c) => `u.${c.trim()}`).join(", ")} FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`
+  ).get(sha256(token));
+  if (!row) return null;
+  if (new Date(row.expires_at).getTime() < Date.now()) {
+    db.prepare("DELETE FROM sessions WHERE id = ?").run(row.session_id);
+    return null;
+  }
+  const { session_id, expires_at: _expires, ...user } = row;
+  void _expires;
+  return { user, sessionId: session_id };
+}
+function readCookie(req, name) {
+  const header = req.headers.cookie;
+  if (!header) return void 0;
+  for (const part of header.split(";")) {
+    const [key, ...rest] = part.trim().split("=");
+    if (key === name) return decodeURIComponent(rest.join("="));
+  }
+  return void 0;
+}
+function sessionCookie(token, expiresAt) {
+  const attrs = [
+    `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Expires=${new Date(expiresAt).toUTCString()}`
+  ];
+  if (process.env.NODE_ENV === "production") attrs.push("Secure");
+  return attrs.join("; ");
+}
+function clearSessionCookie() {
+  return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+}
+function attachUser(req, _res, next) {
+  const token = readCookie(req, SESSION_COOKIE);
+  const found = sessionUser(token);
+  if (found) {
+    req.user = found.user;
+    req.sessionId = found.sessionId;
+  }
+  next();
+}
+function requireAuth(req, res, next) {
+  if (!req.user) {
+    res.status(401).json({ error: "Authentication required", code: "unauthenticated" });
+    return;
+  }
+  next();
+}
+function isAdmin(user) {
+  return user?.role === "owner" || user?.role === "admin";
+}
+function requireAdmin(req, res, next) {
+  if (!req.user) {
+    res.status(401).json({ error: "Authentication required", code: "unauthenticated" });
+    return;
+  }
+  if (!isAdmin(req.user)) {
+    res.status(403).json({ error: "Administrator access required", code: "forbidden" });
+    return;
+  }
+  next();
+}
+function updatePassword(userId, newPassword) {
+  db.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?").run(hashPassword(newPassword), (/* @__PURE__ */ new Date()).toISOString(), userId);
+  db.prepare("DELETE FROM sessions WHERE user_id = ? AND id != COALESCE(?, id)").run(userId, null);
+}
+function verifyUserPassword(userId, password) {
+  const row = db.prepare("SELECT password_hash FROM users WHERE id = ?").get(userId);
+  return verifyPassword(password, row?.password_hash);
+}
+var USER_COLUMNS;
+var init_auth = __esm({
+  "server/auth.ts"() {
+    "use strict";
+    init_db();
+    init_crypto();
+    init_env();
+    USER_COLUMNS = "id, email, username, avatar_url, role, locale, theme, created_at";
+  }
+});
+
+// server/index.ts
+init_env();
+init_db();
+init_auth();
+import express from "express";
+import helmet from "helmet";
+import compression from "compression";
+import fs5 from "node:fs";
+import path5 from "node:path";
+
+// server/util.ts
+var ApiError = class extends Error {
+  status;
+  code;
+  constructor(status, message, code = "error") {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+};
+function fail(status, message, code = "error") {
+  throw new ApiError(status, message, code);
+}
+var asyncRoute = (fn) => (req, res, next) => {
+  Promise.resolve(fn(req, res, next)).catch(next);
+};
+function nowIso() {
+  return (/* @__PURE__ */ new Date()).toISOString();
+}
+function estimateTokens(text) {
+  if (!text) return 0;
+  return Math.ceil(text.length / 3.6);
+}
+var buckets = /* @__PURE__ */ new Map();
+function rateLimit(key, limit, windowMs) {
+  const now = Date.now();
+  const entry = buckets.get(key);
+  if (!entry || entry.resetAt < now) {
+    buckets.set(key, { count: 1, resetAt: now + windowMs });
+    if (buckets.size > 5e3) {
+      for (const [k, v] of buckets) if (v.resetAt < now) buckets.delete(k);
+    }
+    return;
+  }
+  entry.count += 1;
+  if (entry.count > limit) {
+    throw new ApiError(429, "Too many requests, please slow down and try again shortly", "rate_limited");
+  }
+}
+function clientIp(req) {
+  const forwarded = req.headers["x-forwarded-for"];
+  if (typeof forwarded === "string" && forwarded.length > 0) return forwarded.split(",")[0].trim();
+  return req.ip || req.socket.remoteAddress || "unknown";
+}
+function sanitizeRelPath(input) {
+  const raw = String(input || "").replace(/\\/g, "/").trim();
+  if (!raw) fail(400, "File path is required", "invalid_path");
+  if (raw.startsWith("/") || /^[a-zA-Z]:/.test(raw)) fail(400, `Absolute paths are not allowed: ${raw}`, "invalid_path");
+  const parts = raw.split("/").filter((p) => p.length > 0 && p !== ".");
+  if (parts.some((p) => p === "..")) fail(400, `Path traversal is not allowed: ${raw}`, "invalid_path");
+  const clean = parts.join("/");
+  if (clean.length > 400) fail(400, "File path is too long", "invalid_path");
+  return clean;
+}
+function humanBytes(size) {
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+// server/routes/auth.ts
+init_db();
+init_auth();
+import { Router } from "express";
+import { z } from "zod";
+
+// server/oauth.ts
+init_env();
+init_db();
+init_auth();
+init_crypto();
+import crypto3 from "node:crypto";
+import { Router as createRouter } from "express";
+init_db();
+function baseUrl(req) {
+  const proto = req.headers["x-forwarded-proto"]?.split(",")[0]?.trim() || req.protocol || "http";
+  const host = req.headers["x-forwarded-host"]?.split(",")[0]?.trim() || req.get("host");
+  return `${proto}://${host}`;
+}
+async function readJson(response) {
+  const text = await response.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`Unexpected OAuth response: ${text.slice(0, 200)}`);
+  }
+}
+function appleClientSecret() {
+  const teamId = process.env.APPLE_TEAM_ID;
+  const keyId = process.env.APPLE_KEY_ID;
+  const privateKey = process.env.APPLE_PRIVATE_KEY?.replace(/\\n/g, "\n");
+  if (!teamId || !keyId || !privateKey || !OAUTH_ENV.apple.clientId) return null;
+  const header = Buffer.from(JSON.stringify({ alg: "ES256", kid: keyId })).toString("base64url");
+  const now = Math.floor(Date.now() / 1e3);
+  const payload = Buffer.from(
+    JSON.stringify({ iss: teamId, iat: now, exp: now + 3600, aud: "https://appleid.apple.com", sub: OAUTH_ENV.apple.clientId })
+  ).toString("base64url");
+  const signingInput = `${header}.${payload}`;
+  const signature = crypto3.sign("sha256", Buffer.from(signingInput), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url");
+  return `${signingInput}.${signature}`;
+}
+var PROVIDERS = {
+  google: {
+    id: "google",
+    label: "Google",
+    scopes: "openid email profile",
+    configured: () => Boolean(OAUTH_ENV.google.clientId && OAUTH_ENV.google.clientSecret),
+    authorizeUrl: (state, redirectUri) => `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({
+      client_id: OAUTH_ENV.google.clientId,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      scope: "openid email profile",
+      state,
+      access_type: "offline",
+      prompt: "select_account"
+    })}`,
+    exchange: async (code, redirectUri) => {
+      const response = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          code,
+          client_id: OAUTH_ENV.google.clientId,
+          client_secret: OAUTH_ENV.google.clientSecret,
+          redirect_uri: redirectUri,
+          grant_type: "authorization_code"
+        })
+      });
+      if (!response.ok) throw new Error(`Google token exchange failed (${response.status})`);
+      const data = await readJson(response);
+      if (!data.access_token) throw new Error("Google did not return an access token");
+      return { accessToken: data.access_token, scope: data.scope };
+    },
+    profile: async (accessToken) => {
+      const response = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      });
+      if (!response.ok) throw new Error(`Google profile request failed (${response.status})`);
+      const data = await readJson(response);
+      if (!data.email) throw new Error("Google account did not expose an email address");
+      return { providerUserId: data.sub, email: data.email, name: data.name, avatar: data.picture };
+    }
+  },
+  github: {
+    id: "github",
+    label: "GitHub",
+    scopes: "read:user user:email",
+    configured: () => Boolean(OAUTH_ENV.github.clientId && OAUTH_ENV.github.clientSecret),
+    authorizeUrl: (state, redirectUri) => `https://github.com/login/oauth/authorize?${new URLSearchParams({
+      client_id: OAUTH_ENV.github.clientId,
+      redirect_uri: redirectUri,
+      scope: "read:user user:email",
+      state
+    })}`,
+    exchange: async (code, redirectUri) => {
+      const response = await fetch("https://github.com/login/oauth/access_token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          code,
+          client_id: OAUTH_ENV.github.clientId,
+          client_secret: OAUTH_ENV.github.clientSecret,
+          redirect_uri: redirectUri
+        })
+      });
+      if (!response.ok) throw new Error(`GitHub token exchange failed (${response.status})`);
+      const data = await readJson(response);
+      if (!data.access_token) throw new Error(data.error_description || "GitHub did not return an access token");
+      return { accessToken: data.access_token, scope: data.scope };
+    },
+    profile: async (accessToken) => {
+      const headers = { Authorization: `Bearer ${accessToken}`, Accept: "application/vnd.github+json", "User-Agent": "nova-ai-studio" };
+      const response = await fetch("https://api.github.com/user", { headers });
+      if (!response.ok) throw new Error(`GitHub profile request failed (${response.status})`);
+      const data = await readJson(response);
+      let email = data.email ?? null;
+      if (!email) {
+        const emailsResponse = await fetch("https://api.github.com/user/emails", { headers });
+        if (emailsResponse.ok) {
+          const emails = await readJson(emailsResponse);
+          email = emails.find((entry) => entry.primary && entry.verified)?.email ?? emails[0]?.email ?? null;
+        }
+      }
+      if (!email) throw new Error("GitHub account has no accessible email address");
+      return { providerUserId: String(data.id), email, name: data.name ?? data.login, avatar: data.avatar_url };
+    }
+  },
+  microsoft: {
+    id: "microsoft",
+    label: "Microsoft",
+    scopes: "openid profile email User.Read",
+    configured: () => Boolean(OAUTH_ENV.microsoft.clientId && OAUTH_ENV.microsoft.clientSecret),
+    authorizeUrl: (state, redirectUri) => `https://login.microsoftonline.com/common/oauth2/v2.0/authorize?${new URLSearchParams({
+      client_id: OAUTH_ENV.microsoft.clientId,
+      response_type: "code",
+      redirect_uri: redirectUri,
+      response_mode: "query",
+      scope: "openid profile email User.Read",
+      state
+    })}`,
+    exchange: async (code, redirectUri) => {
+      const response = await fetch("https://login.microsoftonline.com/common/oauth2/v2.0/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          code,
+          client_id: OAUTH_ENV.microsoft.clientId,
+          client_secret: OAUTH_ENV.microsoft.clientSecret,
+          redirect_uri: redirectUri,
+          grant_type: "authorization_code"
+        })
+      });
+      if (!response.ok) throw new Error(`Microsoft token exchange failed (${response.status})`);
+      const data = await readJson(response);
+      if (!data.access_token) throw new Error("Microsoft did not return an access token");
+      return { accessToken: data.access_token, scope: data.scope };
+    },
+    profile: async (accessToken) => {
+      const response = await fetch("https://graph.microsoft.com/oidc/userinfo", { headers: { Authorization: `Bearer ${accessToken}` } });
+      if (!response.ok) throw new Error(`Microsoft profile request failed (${response.status})`);
+      const data = await readJson(response);
+      const email = data.email ?? data.preferred_username;
+      if (!email) throw new Error("Microsoft account did not expose an email address");
+      return { providerUserId: data.sub, email, name: data.name, avatar: data.picture };
+    }
+  },
+  apple: {
+    id: "apple",
+    label: "Apple",
+    scopes: "name email",
+    configured: () => Boolean(OAUTH_ENV.apple.clientId && appleClientSecret()),
+    authorizeUrl: (state, redirectUri) => `https://appleid.apple.com/auth/authorize?${new URLSearchParams({
+      client_id: OAUTH_ENV.apple.clientId,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      response_mode: "form_post",
+      scope: "name email",
+      state
+    })}`,
+    exchange: async (code, redirectUri) => {
+      const clientSecret = appleClientSecret();
+      if (!clientSecret) throw new Error("Apple sign-in is not configured");
+      const response = await fetch("https://appleid.apple.com/auth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          code,
+          client_id: OAUTH_ENV.apple.clientId,
+          client_secret: clientSecret,
+          redirect_uri: redirectUri,
+          grant_type: "authorization_code"
+        })
+      });
+      if (!response.ok) throw new Error(`Apple token exchange failed (${response.status})`);
+      const data = await readJson(response);
+      if (!data.id_token) throw new Error("Apple did not return an identity token");
+      return { accessToken: data.id_token };
+    },
+    profile: async (idToken) => {
+      const [, payload] = idToken.split(".");
+      if (!payload) throw new Error("Invalid Apple identity token");
+      const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+      if (!claims.email) throw new Error("Apple account did not expose an email address");
+      return { providerUserId: claims.sub, email: claims.email };
+    }
+  }
+};
+function oauthAvailability() {
+  const result = {};
+  for (const provider of Object.values(PROVIDERS)) {
+    result[provider.id] = { configured: provider.configured(), label: provider.label };
+  }
+  return result;
+}
+var STATE_COOKIE = "nova_oauth_state";
+function sanitizeUsername(value) {
+  const base = value.toLowerCase().replace(/[^a-z0-9_.-]+/g, "").slice(0, 24);
+  return base.length >= 3 ? base : `user${Math.floor(Math.random() * 9e5 + 1e5)}`;
+}
+function uniqueUsername(candidate) {
+  let username = sanitizeUsername(candidate);
+  let attempt = 1;
+  while (db.prepare("SELECT id FROM users WHERE username = ? COLLATE NOCASE").get(username)) {
+    attempt += 1;
+    username = `${sanitizeUsername(candidate).slice(0, 20)}${attempt}`;
+  }
+  return username;
+}
+function upsertOAuthUser(provider, profile) {
+  const link = db.prepare("SELECT user_id FROM oauth_accounts WHERE provider = ? AND provider_user_id = ?").get(provider, profile.providerUserId);
+  if (link) {
+    const user = db.prepare("SELECT id, email, username, avatar_url, role, locale, theme, created_at FROM users WHERE id = ?").get(link.user_id);
+    if (user) return user;
+  }
+  const existing = findUserByEmail(profile.email);
+  if (existing) {
+    db.prepare("INSERT INTO oauth_accounts (id, user_id, provider, provider_user_id, created_at) VALUES (?, ?, ?, ?, ?)").run(
+      newId("oau"),
+      existing.id,
+      provider,
+      profile.providerUserId,
+      nowIso()
+    );
+    return existing;
+  }
+  const registration = registerUser({
+    email: profile.email,
+    username: uniqueUsername(profile.name ?? profile.email.split("@")[0]),
+    password: randomToken(24)
+  });
+  if (!registration.ok) throw new Error(registration.message);
+  db.prepare("INSERT INTO oauth_accounts (id, user_id, provider, provider_user_id, created_at) VALUES (?, ?, ?, ?, ?)").run(
+    newId("oau"),
+    registration.user.id,
+    provider,
+    profile.providerUserId,
+    nowIso()
+  );
+  if (profile.avatar) {
+    db.prepare("UPDATE users SET avatar_url = ? WHERE id = ?").run(profile.avatar, registration.user.id);
+  }
+  return registration.user;
+}
+var oauthRouter = createRouter();
+oauthRouter.get("/:provider/start", (req, res) => {
+  const provider = PROVIDERS[req.params.provider];
+  if (!provider) fail(404, "Unknown sign-in provider", "unknown_provider");
+  if (!provider.configured()) {
+    fail(
+      503,
+      `${provider.label} sign-in is not configured. An administrator must add ${provider.label} OAuth credentials.`,
+      "provider_not_configured"
+    );
+  }
+  rateLimit(`oauth:${clientIp(req)}`, 30, 6e4);
+  const nonce = randomToken(16);
+  const state = `${provider.id}.${nonce}`;
+  const redirectUri = `${baseUrl(req)}/api/${provider.id}/callback`;
+  res.setHeader(
+    "Set-Cookie",
+    `${STATE_COOKIE}=${state}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${process.env.NODE_ENV === "production" ? "; Secure" : ""}`
+  );
+  res.redirect(provider.authorizeUrl(state, redirectUri));
+});
+oauthRouter.get("/:provider/callback", async (req, res) => {
+  const provider = PROVIDERS[req.params.provider];
+  if (!provider) {
+    res.redirect("/?oauth=unknown_provider");
+    return;
+  }
+  const cookieHeader = req.headers.cookie ?? "";
+  const stateCookie = new RegExp(`${STATE_COOKIE}=([^;]+)`).exec(cookieHeader)?.[1];
+  const state = String(req.query.state ?? "");
+  if (!stateCookie || stateCookie !== state || !state.startsWith(`${provider.id}.`)) {
+    res.redirect("/?oauth=invalid_state");
+    return;
+  }
+  const code = String(req.query.code ?? "");
+  if (!code) {
+    res.redirect("/?oauth=denied");
+    return;
+  }
+  try {
+    const redirectUri = `${baseUrl(req)}/api/${provider.id}/callback`;
+    const tokens = await provider.exchange(code, redirectUri);
+    const profile = await provider.profile(tokens.accessToken);
+    const user = upsertOAuthUser(provider.id, profile);
+    const session = createSession(user.id, req.headers["user-agent"]);
+    res.setHeader("Set-Cookie", [sessionCookie(session.token, session.expiresAt), `${STATE_COOKIE}=; Path=/; Max-Age=0`]);
+    res.redirect("/?oauth=success");
+  } catch (err) {
+    console.error("[nova] oauth callback failed", err);
+    res.redirect(`/?oauth=error&message=${encodeURIComponent(err instanceof Error ? err.message : "unknown error")}`);
+  }
+});
+
+// server/routes/auth.ts
+var authRouter = Router();
+var registerSchema = z.object({
+  email: z.string().min(3).max(200),
+  username: z.string().min(3).max(32),
+  password: z.string().min(8).max(200),
+  locale: z.enum(["en", "ar"]).optional()
+});
+authRouter.post(
+  "/register",
+  asyncRoute(async (req, res) => {
+    rateLimit(`register:${clientIp(req)}`, 10, 6e4);
+    const parsed = registerSchema.safeParse(req.body);
+    if (!parsed.success) fail(400, parsed.error.issues[0]?.message ?? "Invalid registration input", "invalid_input");
+    if (countUsers() > 0 && getSetting("registration_enabled", "true") !== "true") {
+      fail(403, "Registration is currently disabled by the administrator", "registration_disabled");
+    }
+    const result = registerUser(parsed.data);
+    if (!result.ok) fail(400, result.message, result.code);
+    const session = createSession(result.user.id, req.headers["user-agent"]);
+    res.setHeader("Set-Cookie", sessionCookie(session.token, session.expiresAt));
+    res.status(201).json({ user: result.user, isFirstOwner: result.isFirstOwner, settings: publicSettings() });
+  })
+);
+var loginSchema = z.object({ identifier: z.string().min(1).max(200), password: z.string().min(1).max(200) });
+authRouter.post(
+  "/login",
+  asyncRoute(async (req, res) => {
+    const ip = clientIp(req);
+    rateLimit(`login:${ip}`, 20, 6e4);
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) fail(400, "Email/username and password are required", "invalid_input");
+    const user = authenticate(parsed.data.identifier, parsed.data.password);
+    if (!user) fail(401, "Incorrect email/username or password", "invalid_credentials");
+    const session = createSession(user.id, req.headers["user-agent"]);
+    res.setHeader("Set-Cookie", sessionCookie(session.token, session.expiresAt));
+    res.json({ user, settings: publicSettings() });
+  })
+);
+authRouter.post(
+  "/logout",
+  asyncRoute(async (req, res) => {
+    const cookie = req.headers.cookie ?? "";
+    const match = /nova_session=([^;]+)/.exec(cookie);
+    if (match) destroySession(decodeURIComponent(match[1]));
+    res.setHeader("Set-Cookie", clearSessionCookie());
+    res.json({ ok: true });
+  })
+);
+authRouter.get(
+  "/me",
+  asyncRoute(async (req, res) => {
+    if (!req.user) {
+      res.json({ user: null, settings: publicSettings(), providers: oauthAvailability(), userCount: countUsers() });
+      return;
+    }
+    const connections = db.prepare("SELECT provider, provider_user_id, created_at FROM oauth_accounts WHERE user_id = ?").all(req.user.id);
+    const hasPassword = Boolean(
+      db.prepare("SELECT password_hash FROM users WHERE id = ?").get(req.user.id).password_hash
+    );
+    res.json({
+      user: req.user,
+      settings: publicSettings(),
+      providers: oauthAvailability(),
+      connections,
+      hasPassword,
+      userCount: countUsers()
+    });
+  })
+);
+var profileSchema = z.object({
+  username: z.string().min(3).max(32).optional(),
+  avatarUrl: z.string().max(2e3).optional(),
+  locale: z.enum(["en", "ar"]).optional(),
+  theme: z.enum(["dark", "light"]).optional()
+});
+authRouter.patch(
+  "/profile",
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const parsed = profileSchema.safeParse(req.body);
+    if (!parsed.success) fail(400, parsed.error.issues[0]?.message ?? "Invalid profile data", "invalid_input");
+    const user = req.user;
+    const updates = [];
+    const values = [];
+    if (parsed.data.username && parsed.data.username !== user.username) {
+      if (!/^[a-zA-Z0-9_.-]+$/.test(parsed.data.username)) fail(400, "Username may only contain letters, numbers, dot, dash and underscore", "invalid_input");
+      const clash = findUserByUsername(parsed.data.username);
+      if (clash && clash.id !== user.id) fail(409, "This username is already taken", "username_taken");
+      updates.push("username = ?");
+      values.push(parsed.data.username);
+    }
+    if (parsed.data.avatarUrl !== void 0) {
+      updates.push("avatar_url = ?");
+      values.push(parsed.data.avatarUrl.trim().slice(0, 2e3) || null);
+    }
+    if (parsed.data.locale) {
+      updates.push("locale = ?");
+      values.push(parsed.data.locale);
+    }
+    if (parsed.data.theme) {
+      updates.push("theme = ?");
+      values.push(parsed.data.theme);
+    }
+    if (updates.length > 0) {
+      updates.push("updated_at = ?");
+      values.push(nowIso());
+      db.prepare(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`).run(...values, user.id);
+    }
+    res.json({ user: findUserById(user.id) });
+  })
+);
+var passwordSchema = z.object({ currentPassword: z.string().max(200).optional(), newPassword: z.string().min(8).max(200) });
+authRouter.post(
+  "/password",
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    rateLimit(`password:${req.user.id}`, 10, 6e4);
+    const parsed = passwordSchema.safeParse(req.body);
+    if (!parsed.success) fail(400, "New password must be at least 8 characters", "invalid_input");
+    const row = db.prepare("SELECT password_hash FROM users WHERE id = ?").get(req.user.id);
+    if (row.password_hash) {
+      if (!parsed.data.currentPassword || !verifyUserPassword(req.user.id, parsed.data.currentPassword)) {
+        fail(401, "Current password is incorrect", "invalid_credentials");
+      }
+    }
+    updatePassword(req.user.id, parsed.data.newPassword);
+    res.json({ ok: true });
+  })
+);
+authRouter.post(
+  "/email",
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const schema = z.object({ email: z.string().min(3).max(200), password: z.string().min(1).max(200) });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) fail(400, "Email and password are required", "invalid_input");
+    if (!verifyUserPassword(req.user.id, parsed.data.password)) fail(401, "Password is incorrect", "invalid_credentials");
+    const email = parsed.data.email.trim().toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) fail(400, "Enter a valid email address", "invalid_input");
+    const clash = findUserByEmail(email);
+    if (clash && clash.id !== req.user.id) fail(409, "That email is already in use", "email_taken");
+    db.prepare("UPDATE users SET email = ?, updated_at = ? WHERE id = ?").run(email, nowIso(), req.user.id);
+    res.json({ user: findUserById(req.user.id) });
+  })
+);
+
+// server/routes/chat.ts
+init_db();
+init_auth();
+import { Router as Router2 } from "express";
+import { z as z2 } from "zod";
+import fs2 from "node:fs";
+import path2 from "node:path";
+
+// server/context.ts
+init_db();
+init_crypto();
+function listEnabledModels() {
+  const rows = db.prepare(
+    `SELECT m.id, m.model_id, m.display_name, m.context_window, m.is_default, p.name AS provider, p.kind AS provider_kind
+       FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id
+       WHERE m.enabled = 1 AND p.enabled = 1
+       ORDER BY m.is_default DESC, p.name ASC, m.display_name ASC`
+  ).all();
+  return rows.map((row) => ({
+    ref: row.id,
+    modelId: row.model_id,
+    displayName: row.display_name,
+    provider: row.provider,
+    providerKind: row.provider_kind,
+    contextWindow: row.context_window,
+    isDefault: row.is_default === 1
+  }));
+}
+function resolveModel(ref) {
+  const baseQuery = `SELECT m.id, m.provider_id, m.model_id, m.display_name, m.context_window, m.max_output,
+      m.enabled AS model_enabled, p.kind AS provider_kind, p.name AS provider_name, p.base_url, p.api_key_enc,
+      p.enabled AS provider_enabled
+    FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id`;
+  let row;
+  if (ref) {
+    row = db.prepare(`${baseQuery} WHERE m.id = ?`).get(ref);
+    if (!row) row = db.prepare(`${baseQuery} WHERE m.model_id = ? ORDER BY m.is_default DESC LIMIT 1`).get(ref);
+  }
+  if (!row) {
+    row = db.prepare(`${baseQuery} WHERE m.enabled = 1 AND p.enabled = 1 ORDER BY m.is_default DESC, m.created_at ASC LIMIT 1`).get();
+  }
+  if (!row) {
+    throw Object.assign(new Error("No AI model is available. An administrator must configure a provider and enable a model."), {
+      status: 409,
+      code: "no_model_configured"
+    });
+  }
+  if (!row.model_enabled || !row.provider_enabled) {
+    throw Object.assign(new Error("The selected AI model is currently disabled by the administrator."), {
+      status: 409,
+      code: "model_disabled"
+    });
+  }
+  const apiKey = decryptSecret(row.api_key_enc);
+  if (!apiKey) {
+    throw Object.assign(new Error("The selected provider has no usable API key. An administrator must update it."), {
+      status: 409,
+      code: "provider_not_configured"
+    });
+  }
+  return {
+    modelRowId: row.id,
+    modelId: row.model_id,
+    displayName: row.display_name,
+    providerId: row.provider_id,
+    providerName: row.provider_name,
+    providerKind: row.provider_kind,
+    contextWindow: row.context_window,
+    maxOutput: row.max_output,
+    ref: row.id,
+    provider: { kind: row.provider_kind, baseUrl: row.base_url, apiKey, name: row.provider_name }
+  };
+}
+var MAX_PROJECT_CONTEXT_CHARS = 24e3;
+function projectContext(projectId, userPrompt) {
+  const project = db.prepare("SELECT name, description, preview_path FROM projects WHERE id = ?").get(projectId);
+  if (!project) return "";
+  const files = db.prepare("SELECT path, content, size FROM project_files WHERE project_id = ? ORDER BY path ASC LIMIT 400").all(projectId);
+  if (files.length === 0) {
+    return `
+
+## Project context
+The linked project "${project.name}" has no files yet. Create the files the user asks for.`;
+  }
+  const manifest = files.map((f) => `- ${f.path} (${f.size} bytes)`).join("\n");
+  const lowerPrompt = userPrompt.toLowerCase();
+  const prioritized = [...files].sort((a, b) => {
+    const score = (path6) => {
+      let value = 0;
+      if (path6 === project.preview_path) value += 3;
+      if (lowerPrompt.includes(path6.toLowerCase())) value += 5;
+      if (path6.split("/").length === 1) value += 1;
+      return value;
+    };
+    return score(b.path) - score(a.path);
+  });
+  let budget = MAX_PROJECT_CONTEXT_CHARS;
+  const chunks = [];
+  for (const file of prioritized) {
+    if (file.size > 2e5) continue;
+    const body = file.content.slice(0, budget);
+    if (budget - body.length < 0) break;
+    budget -= body.length;
+    chunks.push(`### ${file.path}
+\`\`\`
+${body}
+\`\`\``);
+    if (budget < 2e3) break;
+  }
+  return `
+
+## Project context
+Project: "${project.name}"${project.description ? ` \u2014 ${project.description}` : ""}
+Entry file: ${project.preview_path}
+
+Files:
+${manifest}
+
+${chunks.join("\n\n")}`;
+}
+function buildPrompt(conversationId, model, userPrompt) {
+  const systemPrompt = getSetting("system_prompt", "You are NOVA, an expert full-stack engineer.");
+  const conversation = db.prepare("SELECT project_id FROM conversations WHERE id = ?").get(conversationId);
+  const projectSection = conversation?.project_id ? projectContext(conversation.project_id, userPrompt) : "";
+  const system = { role: "system", content: `${systemPrompt}${projectSection}` };
+  const history = db.prepare(
+    `SELECT role, content, status FROM messages WHERE conversation_id = ? AND status = 'complete' AND role IN ('user','assistant')
+       ORDER BY created_at DESC, rowid DESC LIMIT 60`
+  ).all(conversationId);
+  const budget = Math.max(2e3, model.contextWindow - model.maxOutput - 600);
+  let used = estimateTokens(system.content);
+  const selected = [];
+  for (const message of history) {
+    if (!message.content.trim()) continue;
+    const cost = estimateTokens(message.content);
+    if (used + cost > budget && selected.length >= 2) break;
+    used += cost;
+    selected.push({ role: message.role, content: message.content });
+  }
+  selected.reverse();
+  return [system, ...selected];
+}
+
+// server/ai.ts
+var ProviderError = class extends Error {
+  status;
+  constructor(message, status) {
+    super(message);
+    this.name = "ProviderError";
+    this.status = status;
+  }
+};
+async function* parseSse(response) {
+  if (!response.body) throw new ProviderError("Provider returned an empty response body");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let index = buffer.indexOf("\n\n");
+    while (index !== -1) {
+      const rawEvent = buffer.slice(0, index);
+      buffer = buffer.slice(index + 2);
+      for (const line of rawEvent.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) continue;
+        const data = trimmed.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        yield data;
+      }
+      index = buffer.indexOf("\n\n");
+    }
+  }
+  const tail = buffer.trim();
+  if (tail.startsWith("data:")) {
+    const data = tail.slice(5).trim();
+    if (data && data !== "[DONE]") yield data;
+  }
+}
+async function readError(response) {
+  try {
+    const text = await response.text();
+    try {
+      const parsed = JSON.parse(text);
+      if (typeof parsed.error === "string") return parsed.error;
+      if (parsed.error?.message) return parsed.error.message;
+      if (parsed.message) return parsed.message;
+    } catch {
+    }
+    return text.slice(0, 500) || `HTTP ${response.status}`;
+  } catch {
+    return `HTTP ${response.status}`;
+  }
+}
+function trimBaseUrl(baseUrl3, fallback) {
+  const value = (baseUrl3 || fallback).trim();
+  return value.replace(/\/+$/, "");
+}
+async function* streamCompletion(provider, options) {
+  switch (provider.kind) {
+    case "openai":
+    case "openai_compatible": {
+      const base = trimBaseUrl(provider.baseUrl, "https://api.openai.com/v1");
+      const response = await fetch(`${base}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${provider.apiKey}`
+        },
+        body: JSON.stringify({
+          model: options.model,
+          messages: options.messages,
+          stream: true,
+          max_tokens: options.maxOutput,
+          temperature: options.temperature ?? 0.4
+        }),
+        signal: options.signal
+      });
+      if (!response.ok) throw new ProviderError(await readError(response), response.status);
+      for await (const data of parseSse(response)) {
+        try {
+          const parsed = JSON.parse(data);
+          if (parsed.error?.message) throw new ProviderError(parsed.error.message);
+          const text = parsed.choices?.[0]?.delta?.content;
+          if (text) yield text;
+        } catch (err) {
+          if (err instanceof ProviderError) throw err;
+        }
+      }
+      return;
+    }
+    case "anthropic": {
+      const base = trimBaseUrl(provider.baseUrl, "https://api.anthropic.com/v1");
+      const system = options.messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
+      const messages = options.messages.filter((m) => m.role !== "system");
+      const response = await fetch(`${base}/messages`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": provider.apiKey,
+          "anthropic-version": "2023-06-01"
+        },
+        body: JSON.stringify({
+          model: options.model,
+          max_tokens: options.maxOutput,
+          temperature: options.temperature ?? 0.4,
+          system: system || void 0,
+          messages: messages.map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.content })),
+          stream: true
+        }),
+        signal: options.signal
+      });
+      if (!response.ok) throw new ProviderError(await readError(response), response.status);
+      for await (const data of parseSse(response)) {
+        try {
+          const parsed = JSON.parse(data);
+          if (parsed.type === "error" && parsed.error?.message) throw new ProviderError(parsed.error.message);
+          if (parsed.type === "content_block_delta" && parsed.delta?.text) yield parsed.delta.text;
+        } catch (err) {
+          if (err instanceof ProviderError) throw err;
+        }
+      }
+      return;
+    }
+    case "gemini": {
+      const base = trimBaseUrl(provider.baseUrl, "https://generativelanguage.googleapis.com/v1beta");
+      const system = options.messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
+      const contents = options.messages.filter((m) => m.role !== "system").map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] }));
+      const response = await fetch(`${base}/models/${encodeURIComponent(options.model)}:streamGenerateContent?alt=sse`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": provider.apiKey
+        },
+        body: JSON.stringify({
+          contents,
+          systemInstruction: system ? { parts: [{ text: system }] } : void 0,
+          generationConfig: { maxOutputTokens: options.maxOutput, temperature: options.temperature ?? 0.4 }
+        }),
+        signal: options.signal
+      });
+      if (!response.ok) throw new ProviderError(await readError(response), response.status);
+      for await (const data of parseSse(response)) {
+        try {
+          const parsed = JSON.parse(data);
+          if (parsed.error?.message) throw new ProviderError(parsed.error.message);
+          const parts = parsed.candidates?.[0]?.content?.parts ?? [];
+          for (const part of parts) if (part.text) yield part.text;
+        } catch (err) {
+          if (err instanceof ProviderError) throw err;
+        }
+      }
+      return;
+    }
+    default:
+      throw new ProviderError(`Unsupported provider kind: ${provider.kind}`);
+  }
+}
+async function listProviderModels(provider) {
+  if (provider.kind === "openai" || provider.kind === "openai_compatible") {
+    const base2 = trimBaseUrl(provider.baseUrl, "https://api.openai.com/v1");
+    const response2 = await fetch(`${base2}/models`, { headers: { Authorization: `Bearer ${provider.apiKey}` } });
+    if (!response2.ok) throw new ProviderError(await readError(response2), response2.status);
+    const parsed2 = await response2.json();
+    return (parsed2.data ?? []).map((m) => m.id).filter((id) => Boolean(id)).sort();
+  }
+  if (provider.kind === "anthropic") {
+    const base2 = trimBaseUrl(provider.baseUrl, "https://api.anthropic.com/v1");
+    const response2 = await fetch(`${base2}/models`, {
+      headers: { "x-api-key": provider.apiKey, "anthropic-version": "2023-06-01" }
+    });
+    if (!response2.ok) throw new ProviderError(await readError(response2), response2.status);
+    const parsed2 = await response2.json();
+    return (parsed2.data ?? []).map((m) => m.id).filter((id) => Boolean(id));
+  }
+  const base = trimBaseUrl(provider.baseUrl, "https://generativelanguage.googleapis.com/v1beta");
+  const response = await fetch(`${base}/models`, { headers: { "x-goog-api-key": provider.apiKey } });
+  if (!response.ok) throw new ProviderError(await readError(response), response.status);
+  const parsed = await response.json();
+  return (parsed.models ?? []).filter((m) => !m.supportedGenerationMethods || m.supportedGenerationMethods.includes("generateContent")).map((m) => (m.name ?? "").replace(/^models\//, "")).filter(Boolean);
+}
+
+// server/projectFiles.ts
+init_db();
+init_crypto();
+
+// server/templates.ts
+var BASE_STYLES = `:root {
+  color-scheme: dark;
+  --bg: #07080d;
+  --panel: #0f1220;
+  --border: #1f2537;
+  --text: #e8ecf6;
+  --muted: #9aa4bf;
+  --accent: #2f6bff;
+  --accent-2: #7b5cff;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  min-height: 100vh;
+}
+.container { max-width: 960px; margin: 0 auto; padding: 48px 20px; }
+h1 { font-size: 32px; margin: 0 0 12px; }
+p { color: var(--muted); line-height: 1.6; }
+button {
+  background: var(--accent);
+  border: 0;
+  color: white;
+  padding: 10px 18px;
+  border-radius: 10px;
+  font-size: 15px;
+  cursor: pointer;
+}
+button:hover { background: #1f56e0; }
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 24px;
+  margin-top: 24px;
+}
+`;
+var TEMPLATES = {
+  blank: {
+    name: "Blank web app",
+    description: "Minimal HTML, CSS and JavaScript starter",
+    previewPath: "index.html",
+    files: [
+      {
+        path: "index.html",
+        content: `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>My NOVA project</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="container">
+      <h1>Hello from NOVA</h1>
+      <p>Edit <code>index.html</code>, <code>styles.css</code> or <code>app.js</code> in the code editor.</p>
+      <div class="card">
+        <button id="action">Click me</button>
+        <p id="out">Nothing happened yet.</p>
+      </div>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>
+`
+      },
+      { path: "styles.css", content: BASE_STYLES },
+      {
+        path: "app.js",
+        content: `const button = document.getElementById('action');
+const out = document.getElementById('out');
+let clicks = 0;
+button.addEventListener('click', () => {
+  clicks += 1;
+  out.textContent = \`You clicked \${clicks} time\${clicks === 1 ? '' : 's'}.\`;
+});
+`
+      }
+    ]
+  },
+  landing: {
+    name: "Landing page",
+    description: "Responsive marketing page with hero and feature cards",
+    previewPath: "index.html",
+    files: [
+      {
+        path: "index.html",
+        content: `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Nebula \u2014 ship faster</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="nav">
+      <span class="logo">Nebula</span>
+      <nav><a href="#features">Features</a><a href="#contact">Contact</a></nav>
+    </header>
+    <section class="hero">
+      <h1>Ship your next product in days, not months</h1>
+      <p>Nebula gives small teams the tooling of a large engineering org.</p>
+      <a class="cta" href="#features">Get started</a>
+    </section>
+    <section id="features" class="features">
+      <article><h3>Fast by default</h3><p>Edge-ready builds with zero configuration.</p></article>
+      <article><h3>Secure</h3><p>Server-side authorization on every request.</p></article>
+      <article><h3>Observable</h3><p>Structured logs and clear error states.</p></article>
+    </section>
+    <footer id="contact">\xA9 <span id="year"></span> Nebula</footer>
+    <script src="app.js"></script>
+  </body>
+</html>
+`
+      },
+      {
+        path: "styles.css",
+        content: `${BASE_STYLES}
+.nav { display: flex; align-items: center; justify-content: space-between; padding: 20px 32px; border-bottom: 1px solid var(--border); }
+.logo { font-weight: 700; letter-spacing: 0.5px; }
+.nav a { color: var(--muted); text-decoration: none; margin-left: 20px; font-size: 14px; }
+.nav a:hover { color: var(--text); }
+.hero { padding: 96px 24px 64px; text-align: center; }
+.hero h1 { font-size: clamp(28px, 5vw, 48px); max-width: 720px; margin: 0 auto 16px; }
+.hero p { max-width: 560px; margin: 0 auto 28px; }
+.cta { display: inline-block; background: var(--accent); color: #fff; text-decoration: none; padding: 12px 24px; border-radius: 10px; }
+.features { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); max-width: 960px; margin: 0 auto; padding: 24px; }
+.features article { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 20px; }
+footer { text-align: center; color: var(--muted); padding: 40px; font-size: 13px; }
+`
+      },
+      {
+        path: "app.js",
+        content: `document.getElementById('year').textContent = String(new Date().getFullYear());
+`
+      }
+    ]
+  },
+  todo: {
+    name: "Task app",
+    description: "Interactive task list with local persistence",
+    previewPath: "index.html",
+    files: [
+      {
+        path: "index.html",
+        content: `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tasks</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="container">
+      <h1>Tasks</h1>
+      <form id="form">
+        <input id="input" placeholder="What needs doing?" autocomplete="off" />
+        <button type="submit">Add</button>
+      </form>
+      <ul id="list"></ul>
+      <p id="empty">No tasks yet.</p>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>
+`
+      },
+      {
+        path: "styles.css",
+        content: `${BASE_STYLES}
+form { display: flex; gap: 10px; margin-bottom: 20px; }
+input { flex: 1; padding: 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--panel); color: var(--text); }
+ul { list-style: none; padding: 0; margin: 0; }
+li { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; margin-bottom: 8px; }
+li.done span { text-decoration: line-through; color: var(--muted); }
+li button { background: transparent; color: #ff6b6b; padding: 4px 8px; }
+`
+      },
+      {
+        path: "app.js",
+        content: `const KEY = 'nova-tasks';
+const list = document.getElementById('list');
+const empty = document.getElementById('empty');
+const input = document.getElementById('input');
+let tasks = JSON.parse(localStorage.getItem(KEY) || '[]');
+
+function render() {
+  list.innerHTML = '';
+  empty.style.display = tasks.length ? 'none' : 'block';
+  tasks.forEach((task, index) => {
+    const li = document.createElement('li');
+    if (task.done) li.className = 'done';
+    const label = document.createElement('span');
+    label.textContent = task.title;
+    label.style.cursor = 'pointer';
+    label.addEventListener('click', () => {
+      tasks[index].done = !tasks[index].done;
+      save();
+    });
+    const remove = document.createElement('button');
+    remove.textContent = 'Delete';
+    remove.addEventListener('click', () => {
+      tasks.splice(index, 1);
+      save();
+    });
+    li.append(label, remove);
+    list.append(li);
+  });
+}
+
+function save() {
+  localStorage.setItem(KEY, JSON.stringify(tasks));
+  render();
+}
+
+document.getElementById('form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const title = input.value.trim();
+  if (!title) return;
+  tasks.push({ title, done: false });
+  input.value = '';
+  save();
+});
+
+render();
+`
+      }
+    ]
+  }
+};
+var TEMPLATE_KEYS = Object.keys(TEMPLATES);
+
+// server/projectFiles.ts
+init_env();
+function getProject(projectId, ownerId) {
+  if (ownerId) {
+    return db.prepare("SELECT * FROM projects WHERE id = ? AND owner_id = ?").get(projectId, ownerId);
+  }
+  return db.prepare("SELECT * FROM projects WHERE id = ?").get(projectId);
+}
+function requireProject(projectId, ownerId) {
+  const project = getProject(projectId, ownerId);
+  if (!project) fail(404, "Project not found", "project_not_found");
+  return project;
+}
+function createProject(ownerId, input) {
+  const name = input.name.trim().slice(0, 120) || "Untitled project";
+  const templateKey = input.template && TEMPLATES[input.template] ? input.template : "blank";
+  const template = TEMPLATES[templateKey];
+  const id = newId("prj");
+  const now = nowIso();
+  const create = db.transaction(() => {
+    db.prepare(
+      "INSERT INTO projects (id, owner_id, name, description, template, preview_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    ).run(id, ownerId, name, (input.description ?? "").slice(0, 500), templateKey, template.previewPath, now, now);
+    const insertFile = db.prepare(
+      "INSERT INTO project_files (id, project_id, path, content, is_binary, size, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)"
+    );
+    for (const file of template.files) {
+      insertFile.run(newId("pfl"), id, file.path, file.content, Buffer.byteLength(file.content), now);
+    }
+  });
+  create();
+  return getProject(id, ownerId);
+}
+function listProjectFiles(projectId) {
+  const rows = db.prepare("SELECT id, path, size, updated_at FROM project_files WHERE project_id = ? ORDER BY path ASC").all(projectId);
+  return rows.map((row) => ({ id: row.id, path: row.path, size: row.size, updatedAt: row.updated_at }));
+}
+function getProjectFile(projectId, path6) {
+  return db.prepare("SELECT * FROM project_files WHERE project_id = ? AND path = ?").get(projectId, sanitizeRelPath(path6));
+}
+function upsertProjectFile(projectId, rawPath, content) {
+  const path6 = sanitizeRelPath(rawPath);
+  const size = Buffer.byteLength(content);
+  if (size > LIMITS.maxProjectFileBytes) fail(413, `File ${path6} exceeds the ${LIMITS.maxProjectFileBytes} byte limit`, "file_too_large");
+  const now = nowIso();
+  db.prepare(
+    `INSERT INTO project_files (id, project_id, path, content, is_binary, size, updated_at)
+     VALUES (?, ?, ?, ?, 0, ?, ?)
+     ON CONFLICT(project_id, path) DO UPDATE SET content = excluded.content, size = excluded.size, updated_at = excluded.updated_at`
+  ).run(newId("pfl"), projectId, path6, content, size, now);
+  db.prepare("UPDATE projects SET updated_at = ? WHERE id = ?").run(now, projectId);
+  return { path: path6, size };
+}
+function deleteProjectFile(projectId, rawPath) {
+  const path6 = sanitizeRelPath(rawPath);
+  const result = db.prepare("DELETE FROM project_files WHERE project_id = ? AND path = ?").run(projectId, path6);
+  if (result.changes === 0) fail(404, `File not found: ${path6}`, "file_not_found");
+  db.prepare("UPDATE projects SET updated_at = ? WHERE id = ?").run(nowIso(), projectId);
+}
+function extractFileBlocks(text) {
+  const blocks = [];
+  const pattern = /```file[ \t]+path=("[^"]+"|'[^']+'|\S+)[^\n]*\n([\s\S]*?)```/g;
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    const rawPath = match[1].replace(/^["']|["']$/g, "");
+    const content = match[2];
+    try {
+      const path6 = sanitizeRelPath(rawPath);
+      if (Buffer.byteLength(content) > LIMITS.maxProjectFileBytes) continue;
+      blocks.push({ path: path6, content });
+    } catch {
+    }
+  }
+  const seen = /* @__PURE__ */ new Set();
+  return blocks.filter((block) => {
+    if (seen.has(block.path)) return false;
+    seen.add(block.path);
+    return true;
+  });
+}
+function applyFileBlocks(projectId, blocks) {
+  if (blocks.length === 0) return [];
+  const applied = [];
+  const apply = db.transaction(() => {
+    for (const block of blocks) {
+      upsertProjectFile(projectId, block.path, block.content);
+      applied.push(block.path);
+    }
+  });
+  apply();
+  return applied;
+}
+function projectStats(projectId) {
+  const row = db.prepare("SELECT COUNT(*) AS files, COALESCE(SUM(size),0) AS bytes FROM project_files WHERE project_id = ?").get(projectId);
+  return { files: row.files, bytes: row.bytes };
+}
+
+// server/routes/chat.ts
+init_env();
+init_crypto();
+var chatRouter = Router2();
+chatRouter.use(requireAuth);
+function ownedConversation(id, userId) {
+  const row = db.prepare("SELECT * FROM conversations WHERE id = ? AND owner_id = ?").get(id, userId);
+  if (!row) fail(404, "Conversation not found", "conversation_not_found");
+  return row;
+}
+function messageList(conversationId, limit, before) {
+  const rows = before ? db.prepare(
+    `SELECT * FROM messages WHERE conversation_id = ? AND created_at < ? ORDER BY created_at DESC, rowid DESC LIMIT ?`
+  ).all(conversationId, before, limit) : db.prepare(`SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(conversationId, limit);
+  return rows.reverse();
+}
+chatRouter.get(
+  "/conversations",
+  asyncRoute(async (req, res) => {
+    const limit = clamp(Number(req.query.limit ?? 30), 1, 100);
+    const offset = Math.max(0, Number(req.query.offset ?? 0) || 0);
+    const search = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    const rows = search ? db.prepare(
+      `SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
+             FROM conversations c WHERE c.owner_id = ? AND c.title LIKE ?
+             ORDER BY COALESCE(c.last_message_at, c.updated_at) DESC LIMIT ? OFFSET ?`
+    ).all(req.user.id, `%${search}%`, limit, offset) : db.prepare(
+      `SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
+             FROM conversations c WHERE c.owner_id = ?
+             ORDER BY COALESCE(c.last_message_at, c.updated_at) DESC LIMIT ? OFFSET ?`
+    ).all(req.user.id, limit, offset);
+    const total = db.prepare("SELECT COUNT(*) AS n FROM conversations WHERE owner_id = ?").get(req.user.id).n;
+    res.json({ conversations: rows, total, limit, offset });
+  })
+);
+var createConversationSchema = z2.object({
+  title: z2.string().max(200).optional(),
+  projectId: z2.string().max(64).nullable().optional(),
+  modelRef: z2.string().max(64).nullable().optional()
+});
+chatRouter.post(
+  "/conversations",
+  asyncRoute(async (req, res) => {
+    const parsed = createConversationSchema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Invalid conversation payload", "invalid_input");
+    if (parsed.data.projectId) requireProject(parsed.data.projectId, req.user.id);
+    const id = newId("cnv");
+    const now = nowIso();
+    db.prepare(
+      `INSERT INTO conversations (id, owner_id, project_id, title, model_ref, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, req.user.id, parsed.data.projectId ?? null, parsed.data.title?.trim() || "New conversation", parsed.data.modelRef ?? null, now, now);
+    res.status(201).json({ conversation: ownedConversation(id, req.user.id) });
+  })
+);
+chatRouter.get(
+  "/conversations/:id",
+  asyncRoute(async (req, res) => {
+    const conversation = ownedConversation(String(req.params.id), req.user.id);
+    const limit = clamp(Number(req.query.limit ?? 200), 1, 500);
+    const before = typeof req.query.before === "string" ? req.query.before : void 0;
+    const messages = messageList(conversation.id, limit, before);
+    const project = conversation.project_id ? requireProject(conversation.project_id, req.user.id) : null;
+    res.json({ conversation, messages, project, hasMore: messages.length === limit });
+  })
+);
+chatRouter.patch(
+  "/conversations/:id",
+  asyncRoute(async (req, res) => {
+    const conversation = ownedConversation(String(req.params.id), req.user.id);
+    const schema = z2.object({
+      title: z2.string().min(1).max(200).optional(),
+      projectId: z2.string().max(64).nullable().optional(),
+      modelRef: z2.string().max(64).nullable().optional()
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Invalid conversation update", "invalid_input");
+    if (parsed.data.projectId) requireProject(parsed.data.projectId, req.user.id);
+    db.prepare(
+      `UPDATE conversations SET title = ?, project_id = ?, model_ref = ?, updated_at = ? WHERE id = ? AND owner_id = ?`
+    ).run(
+      parsed.data.title?.trim() || conversation.title,
+      parsed.data.projectId === void 0 ? conversation.project_id : parsed.data.projectId,
+      parsed.data.modelRef === void 0 ? conversation.model_ref : parsed.data.modelRef,
+      nowIso(),
+      conversation.id,
+      req.user.id
+    );
+    res.json({ conversation: ownedConversation(conversation.id, req.user.id) });
+  })
+);
+chatRouter.delete(
+  "/conversations/:id",
+  asyncRoute(async (req, res) => {
+    const conversation = ownedConversation(String(req.params.id), req.user.id);
+    db.prepare("DELETE FROM conversations WHERE id = ? AND owner_id = ?").run(conversation.id, req.user.id);
+    res.json({ ok: true });
+  })
+);
+chatRouter.get(
+  "/models",
+  asyncRoute(async (_req, res) => {
+    res.json({ models: listEnabledModels() });
+  })
+);
+var attachmentSchema = z2.object({ uploadId: z2.string().min(3).max(64) });
+var sendSchema = z2.object({
+  conversationId: z2.string().min(3).max(64).optional().nullable(),
+  projectId: z2.string().max(64).optional().nullable(),
+  modelRef: z2.string().max(64).optional().nullable(),
+  content: z2.string().max(6e4).default(""),
+  clientRequestId: z2.string().min(8).max(120),
+  retry: z2.boolean().optional(),
+  attachments: z2.array(attachmentSchema).max(8).optional()
+});
+var TEXT_KINDS = /* @__PURE__ */ new Set(["code", "document"]);
+function attachmentContext(ownerId, ids) {
+  if (ids.length === 0) return { text: "", ids: [] };
+  const placeholders = ids.map(() => "?").join(",");
+  const rows = db.prepare(`SELECT * FROM uploads WHERE owner_id = ? AND id IN (${placeholders})`).all(ownerId, ...ids);
+  const parts = [];
+  let budget = 16e3;
+  for (const row of rows) {
+    if (TEXT_KINDS.has(row.kind) && budget > 0) {
+      try {
+        const raw = fs2.readFileSync(path2.join(UPLOAD_DIR, row.stored_name), "utf8");
+        const body = raw.slice(0, budget);
+        budget -= body.length;
+        parts.push(`Attached file ${row.filename}:
+\`\`\`
+${body}
+\`\`\``);
+      } catch {
+        parts.push(`Attached file ${row.filename} (could not be read).`);
+      }
+    } else {
+      parts.push(`Attached ${row.kind} file: ${row.filename} (${row.mime}, ${row.size} bytes).`);
+    }
+  }
+  return { text: parts.join("\n\n"), ids: rows.map((row) => row.id) };
+}
+chatRouter.post(
+  "/chat/send",
+  asyncRoute(async (req, res) => {
+    const user = req.user;
+    rateLimit(`chat:${user.id}`, 40, 6e4);
+    const parsed = sendSchema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, parsed.error.issues[0]?.message ?? "Invalid message payload", "invalid_input");
+    const body = parsed.data;
+    if (!body.content.trim() && (body.attachments?.length ?? 0) === 0) fail(400, "Message content is required", "empty_message");
+    let conversation;
+    if (body.conversationId) {
+      conversation = ownedConversation(body.conversationId, user.id);
+    } else {
+      if (body.projectId) requireProject(body.projectId, user.id);
+      const id = newId("cnv");
+      const now2 = nowIso();
+      db.prepare(
+        `INSERT INTO conversations (id, owner_id, project_id, title, model_ref, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(id, user.id, body.projectId ?? null, "New conversation", body.modelRef ?? null, now2, now2);
+      conversation = ownedConversation(id, user.id);
+    }
+    let model;
+    try {
+      model = resolveModel(body.modelRef ?? conversation.model_ref);
+    } catch (err) {
+      const status = err.status ?? 409;
+      const code = err.code ?? "model_unavailable";
+      fail(status, err.message, code);
+    }
+    const attachments = attachmentContext(user.id, (body.attachments ?? []).map((a) => a.uploadId));
+    const promptText = attachments.text ? `${body.content}
+
+${attachments.text}`.trim() : body.content.trim();
+    const existing = db.prepare("SELECT * FROM messages WHERE conversation_id = ? AND client_request_id = ?").get(conversation.id, body.clientRequestId);
+    if (existing && !body.retry) {
+      res.json({ duplicate: true, conversationId: conversation.id, userMessage: existing });
+      return;
+    }
+    const now = nowIso();
+    let userMessageId = existing?.id ?? "";
+    const persistUserMessage = db.transaction(() => {
+      if (!existing) {
+        const id = newId("msg");
+        db.prepare(
+          `INSERT INTO messages (id, conversation_id, role, content, model_ref, status, client_request_id, tokens_in, created_at)
+           VALUES (?, ?, 'user', ?, ?, 'complete', ?, ?, ?)`
+        ).run(id, conversation.id, promptText, model.modelRowId, body.clientRequestId, estimateTokens(promptText), now);
+        userMessageId = id;
+        for (const uploadId of attachments.ids) {
+          db.prepare("UPDATE uploads SET conversation_id = ? WHERE id = ? AND owner_id = ?").run(conversation.id, uploadId, user.id);
+        }
+        const title = conversation.title === "New conversation" || !conversation.title.trim() ? promptText.replace(/\s+/g, " ").slice(0, 70) || "New conversation" : conversation.title;
+        db.prepare(
+          `UPDATE conversations SET title = ?, updated_at = ?, last_message_at = ?, model_ref = ? WHERE id = ? AND owner_id = ?`
+        ).run(title, now, now, model.modelRowId, conversation.id, user.id);
+      } else {
+        db.prepare("UPDATE conversations SET updated_at = ?, last_message_at = ?, model_ref = ? WHERE id = ? AND owner_id = ?").run(
+          now,
+          now,
+          model.modelRowId,
+          conversation.id,
+          user.id
+        );
+      }
+    });
+    persistUserMessage();
+    const verified = ownedConversation(conversation.id, user.id);
+    res.status(200);
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+    const sendEvent = (event, data) => {
+      if (res.writableEnded) return;
+      res.write(`event: ${event}
+data: ${JSON.stringify(data)}
+
+`);
+    };
+    const controller = new AbortController();
+    let clientGone = false;
+    req.on("close", () => {
+      if (!res.writableEnded) {
+        clientGone = true;
+        controller.abort();
+      }
+    });
+    sendEvent("start", {
+      conversationId: verified.id,
+      userMessageId,
+      model: { ref: model.modelRowId, id: model.modelId, name: model.displayName, provider: model.providerName }
+    });
+    let assistantText = "";
+    let failed = false;
+    let failureMessage = "";
+    try {
+      const messages = buildPrompt(verified.id, model, promptText);
+      for await (const chunk of streamCompletion(model.provider, {
+        model: model.modelId,
+        messages,
+        maxOutput: model.maxOutput,
+        temperature: Number(getSetting("temperature", "0.7")) || 0.7,
+        signal: controller.signal
+      })) {
+        assistantText += chunk;
+        sendEvent("delta", { text: chunk });
+      }
+    } catch (err) {
+      if (controller.signal.aborted && clientGone) {
+      } else {
+        failed = true;
+        failureMessage = err instanceof ProviderError ? err.message : err instanceof Error ? err.message : "The AI provider request failed.";
+        logError("chat.provider", failureMessage, { provider: model.providerName, model: model.modelId }, user.id);
+      }
+    }
+    const finalText = assistantText.trim();
+    const finishedAt = nowIso();
+    let assistantMessageId = null;
+    try {
+      const finish = db.transaction(() => {
+        if (finalText) {
+          assistantMessageId = newId("msg");
+          db.prepare(
+            `INSERT INTO messages (id, conversation_id, role, content, model_ref, provider_id, status, error, tokens_in, tokens_out, created_at)
+             VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, 0, ?, ?)`
+          ).run(
+            assistantMessageId,
+            verified.id,
+            assistantText,
+            model.modelRowId,
+            model.providerId,
+            failed ? "error" : "complete",
+            failed ? failureMessage : null,
+            estimateTokens(assistantText),
+            finishedAt
+          );
+        }
+        db.prepare("UPDATE conversations SET updated_at = ?, last_message_at = ? WHERE id = ? AND owner_id = ?").run(
+          finishedAt,
+          finishedAt,
+          verified.id,
+          user.id
+        );
+        db.prepare(
+          `INSERT INTO usage_events (id, user_id, provider_id, model_ref, conversation_id, kind, tokens_in, tokens_out, ok, error, created_at)
+           VALUES (?, ?, ?, ?, ?, 'chat', ?, ?, ?, ?, ?)`
+        ).run(
+          newId("use"),
+          user.id,
+          model.providerId,
+          model.modelRowId,
+          verified.id,
+          estimateTokens(promptText),
+          estimateTokens(assistantText),
+          failed ? 0 : 1,
+          failed ? failureMessage : null,
+          finishedAt
+        );
+      });
+      finish();
+    } catch (err) {
+      logError("chat.persist", err instanceof Error ? err.message : String(err), null, user.id);
+      sendEvent("error", { message: "The reply could not be saved. Please retry.", code: "persist_failed" });
+      res.end();
+      return;
+    }
+    let appliedFiles = [];
+    if (!failed && finalText && verified.project_id) {
+      try {
+        const blocks = extractFileBlocks(assistantText);
+        if (blocks.length > 0) appliedFiles = applyFileBlocks(verified.project_id, blocks);
+      } catch (err) {
+        logError("chat.apply_files", err instanceof Error ? err.message : String(err), null, user.id);
+      }
+    }
+    if (appliedFiles.length > 0) sendEvent("files", { applied: appliedFiles });
+    if (failed) {
+      sendEvent("error", { message: failureMessage, code: "provider_error", retryable: true });
+    } else {
+      sendEvent("done", {
+        conversationId: verified.id,
+        messageId: assistantMessageId,
+        stopped: clientGone,
+        appliedFiles
+      });
+    }
+    res.end();
+  })
+);
+chatRouter.get(
+  "/usage/summary",
+  asyncRoute(async (req, res) => {
+    const isAdmin2 = req.user.role === "owner" || req.user.role === "admin";
+    const scope = isAdmin2 ? "" : "AND user_id = ?";
+    const params = isAdmin2 ? [] : [req.user.id];
+    const rows = db.prepare(
+      `SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS requests,
+                COALESCE(SUM(tokens_in), 0) AS tokens_in, COALESCE(SUM(tokens_out), 0) AS tokens_out,
+                COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS failures
+         FROM usage_events WHERE created_at >= ? ${scope}
+         GROUP BY day ORDER BY day DESC LIMIT 30`
+    ).all(new Date(Date.now() - 30 * 864e5).toISOString(), ...params);
+    res.json({ days: rows, limits: { maxUploadBytes: LIMITS.maxUploadBytes } });
+  })
+);
+
+// server/routes/projects.ts
+init_db();
+init_auth();
+import { Router as Router3 } from "express";
+import { z as z3 } from "zod";
+import fs3 from "node:fs";
+import path3 from "node:path";
+init_env();
+var projectsRouter = Router3();
+projectsRouter.use(requireAuth);
+projectsRouter.get(
+  "/templates",
+  asyncRoute(async (_req, res) => {
+    res.json({
+      templates: TEMPLATE_KEYS.map((key) => ({
+        key,
+        name: TEMPLATES[key].name,
+        description: TEMPLATES[key].description,
+        files: TEMPLATES[key].files.length
+      }))
+    });
+  })
+);
+projectsRouter.get(
+  "/projects",
+  asyncRoute(async (req, res) => {
+    const limit = clamp(Number(req.query.limit ?? 24), 1, 100);
+    const offset = Math.max(0, Number(req.query.offset ?? 0) || 0);
+    const search = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    const rows = db.prepare(
+      `SELECT p.*, (SELECT COUNT(*) FROM project_files f WHERE f.project_id = p.id) AS file_count,
+                (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id) AS conversation_count
+         FROM projects p WHERE p.owner_id = ? ${search ? "AND p.name LIKE ?" : ""}
+         ORDER BY p.updated_at DESC LIMIT ? OFFSET ?`
+    ).all(...search ? [req.user.id, `%${search}%`, limit, offset] : [req.user.id, limit, offset]);
+    const total = db.prepare("SELECT COUNT(*) AS n FROM projects WHERE owner_id = ?").get(req.user.id).n;
+    res.json({ projects: rows, total, limit, offset });
+  })
+);
+var createSchema = z3.object({
+  name: z3.string().min(1).max(120),
+  description: z3.string().max(2e3).optional(),
+  template: z3.string().max(40).optional()
+});
+projectsRouter.post(
+  "/projects",
+  asyncRoute(async (req, res) => {
+    const parsed = createSchema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "A project name is required", "invalid_input");
+    if (parsed.data.template && !TEMPLATES[parsed.data.template]) fail(400, "Unknown project template", "invalid_template");
+    const project = createProject(req.user.id, parsed.data);
+    res.status(201).json({ project, files: listProjectFiles(project.id) });
+  })
+);
+projectsRouter.get(
+  "/projects/:id",
+  asyncRoute(async (req, res) => {
+    const project = requireProject(String(req.params.id), req.user.id);
+    res.json({ project, files: listProjectFiles(project.id), stats: projectStats(project.id) });
+  })
+);
+projectsRouter.patch(
+  "/projects/:id",
+  asyncRoute(async (req, res) => {
+    const project = requireProject(String(req.params.id), req.user.id);
+    const schema = z3.object({
+      name: z3.string().min(1).max(120).optional(),
+      description: z3.string().max(2e3).optional(),
+      previewPath: z3.string().max(300).optional()
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Invalid project update", "invalid_input");
+    db.prepare("UPDATE projects SET name = ?, description = ?, preview_path = ?, updated_at = ? WHERE id = ?").run(
+      parsed.data.name?.trim() || project.name,
+      parsed.data.description ?? project.description,
+      parsed.data.previewPath ? sanitizeRelPath(parsed.data.previewPath) : project.preview_path,
+      nowIso(),
+      project.id
+    );
+    res.json({ project: requireProject(project.id, req.user.id) });
+  })
+);
+projectsRouter.delete(
+  "/projects/:id",
+  asyncRoute(async (req, res) => {
+    const project = requireProject(String(req.params.id), req.user.id);
+    db.prepare("DELETE FROM projects WHERE id = ?").run(project.id);
+    res.json({ ok: true });
+  })
+);
+projectsRouter.get(
+  "/projects/:id/files",
+  asyncRoute(async (req, res) => {
+    const project = requireProject(String(req.params.id), req.user.id);
+    res.json({ files: listProjectFiles(project.id), stats: projectStats(project.id) });
+  })
+);
+projectsRouter.get(
+  "/projects/:id/file",
+  asyncRoute(async (req, res) => {
+    const project = requireProject(String(req.params.id), req.user.id);
+    const relPath = sanitizeRelPath(String(req.query.path ?? ""));
+    const file = getProjectFile(project.id, relPath);
+    if (!file) fail(404, "File not found in this project", "file_not_found");
+    res.json({ file });
+  })
+);
+var writeSchema = z3.object({ path: z3.string().min(1).max(300), content: z3.string().max(2e6) });
+projectsRouter.put(
+  "/projects/:id/file",
+  asyncRoute(async (req, res) => {
+    const project = requireProject(String(req.params.id), req.user.id);
+    const parsed = writeSchema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "A file path and content are required", "invalid_input");
+    const result = upsertProjectFile(project.id, parsed.data.path, parsed.data.content);
+    db.prepare("UPDATE projects SET updated_at = ? WHERE id = ?").run(nowIso(), project.id);
+    res.json({ file: { path: result.path, size: result.size } });
+  })
+);
+projectsRouter.delete(
+  "/projects/:id/file",
+  asyncRoute(async (req, res) => {
+    const project = requireProject(String(req.params.id), req.user.id);
+    const relPath = sanitizeRelPath(String(req.query.path ?? ""));
+    if (relPath === project.preview_path) fail(400, "The preview entry file cannot be deleted", "protected_file");
+    deleteProjectFile(project.id, relPath);
+    res.json({ ok: true });
+  })
+);
+var previewRouter = Router3();
+var MIME = {
+  html: "text/html; charset=utf-8",
+  htm: "text/html; charset=utf-8",
+  css: "text/css; charset=utf-8",
+  js: "text/javascript; charset=utf-8",
+  mjs: "text/javascript; charset=utf-8",
+  json: "application/json; charset=utf-8",
+  svg: "image/svg+xml",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  ico: "image/x-icon",
+  txt: "text/plain; charset=utf-8",
+  md: "text/plain; charset=utf-8",
+  mp4: "video/mp4",
+  webm: "video/webm",
+  woff2: "font/woff2"
+};
+previewRouter.get("/:projectId/*splat", asyncRoute(async (req, res) => {
+  const projectId = String(req.params.projectId);
+  const project = db.prepare("SELECT * FROM projects WHERE id = ?").get(projectId);
+  if (!project) {
+    res.status(404).type("text/plain").send("Preview not found");
+    return;
+  }
+  const cookieHeader = req.headers.cookie ?? "";
+  const token = /nova_session=([^;]+)/.exec(cookieHeader)?.[1];
+  if (!token) {
+    res.status(401).type("text/plain").send("Sign in to view this preview");
+    return;
+  }
+  const session = (await Promise.resolve().then(() => (init_auth(), auth_exports))).sessionUser(decodeURIComponent(token));
+  if (!session || session.user.id !== project.owner_id && session.user.role === "user") {
+    res.status(403).type("text/plain").send("This preview belongs to another account");
+    return;
+  }
+  const rawPath = Array.isArray(req.params.splat) ? req.params.splat.join("/") : String(req.params.splat ?? "");
+  let relPath = rawPath.replace(/^\/+/, "");
+  if (!relPath) relPath = project.preview_path;
+  const file = getProjectFile(project.id, sanitizeRelPath(relPath));
+  if (!file) {
+    const fallback = getProjectFile(project.id, project.preview_path);
+    if (!fallback) {
+      res.status(404).type("text/html").send('<!doctype html><meta charset="utf-8"><body style="background:#07080d;color:#e8ecf6;font-family:system-ui;padding:40px">This project has no preview file yet. Ask NOVA to create one.</body>');
+      return;
+    }
+    res.setHeader("Content-Type", MIME.html);
+    res.send(fallback.content);
+    return;
+  }
+  const ext = file.path.split(".").pop()?.toLowerCase() ?? "";
+  res.setHeader("Content-Type", MIME[ext] ?? "application/octet-stream");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval' https:; frame-ancestors 'self'"
+  );
+  res.send(file.content);
+}));
+var mediaRouter = Router3();
+mediaRouter.use(requireAuth);
+mediaRouter.get(
+  "/media/:uploadId",
+  asyncRoute(async (req, res) => {
+    const row = db.prepare("SELECT * FROM uploads WHERE id = ?").get(req.params.uploadId);
+    if (!row) fail(404, "File not found", "upload_not_found");
+    if (row.owner_id !== req.user.id && req.user.role === "user") fail(403, "This file belongs to another account", "forbidden");
+    const full = path3.join(UPLOAD_DIR, row.stored_name);
+    if (!fs3.existsSync(full)) fail(410, "The stored file is no longer available", "file_missing");
+    res.setHeader("Content-Type", row.mime);
+    res.setHeader("Content-Disposition", `inline; filename="${row.filename.replace(/"/g, "")}"`);
+    res.setHeader("Cache-Control", "private, max-age=300");
+    const stat = fs3.statSync(full);
+    const range = req.headers.range;
+    if (range && row.mime.startsWith("video/")) {
+      const match = /bytes=(\d*)-(\d*)/.exec(range);
+      const start = match?.[1] ? Number(match[1]) : 0;
+      const end = match?.[2] ? Number(match[2]) : Math.min(start + LIMITS.maxUploadBytes - 1, stat.size - 1);
+      res.status(206);
+      res.setHeader("Content-Range", `bytes ${start}-${end}/${stat.size}`);
+      res.setHeader("Accept-Ranges", "bytes");
+      res.setHeader("Content-Length", String(end - start + 1));
+      fs3.createReadStream(full, { start, end }).pipe(res);
+      return;
+    }
+    res.setHeader("Content-Length", String(stat.size));
+    fs3.createReadStream(full).pipe(res);
+  })
+);
+
+// server/routes/admin.ts
+init_db();
+init_auth();
+import { Router as Router4 } from "express";
+import { z as z4 } from "zod";
+init_crypto();
+init_env();
+var adminRouter = Router4();
+adminRouter.use(requireAdmin);
+var PROVIDER_KINDS = ["openai", "openai_compatible", "anthropic", "gemini"];
+function providerRow(id) {
+  const row = db.prepare("SELECT * FROM ai_providers WHERE id = ?").get(id);
+  if (!row) fail(404, "AI provider not found", "provider_not_found");
+  return row;
+}
+function safeProvider(row) {
+  return {
+    id: row.id,
+    kind: row.kind,
+    name: row.name,
+    baseUrl: row.base_url,
+    enabled: row.enabled === 1,
+    hasKey: Boolean(row.api_key_enc),
+    maskedKey: maskSecret(decryptSecret(row.api_key_enc)),
+    createdAt: row.created_at
+  };
+}
+adminRouter.get(
+  "/overview",
+  asyncRoute(async (_req, res) => {
+    const count = (sql, ...params) => db.prepare(sql).get(...params).n;
+    const providers = db.prepare("SELECT * FROM ai_providers ORDER BY created_at ASC").all();
+    const models = db.prepare(
+      `SELECT m.*, p.name AS provider_name FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id
+         ORDER BY m.is_default DESC, p.name ASC, m.display_name ASC`
+    ).all();
+    res.json({
+      stats: {
+        users: count("SELECT COUNT(*) AS n FROM users"),
+        projects: count("SELECT COUNT(*) AS n FROM projects"),
+        conversations: count("SELECT COUNT(*) AS n FROM conversations"),
+        messages: count("SELECT COUNT(*) AS n FROM messages"),
+        uploads: count("SELECT COUNT(*) AS n FROM uploads"),
+        enabledModels: count("SELECT COUNT(*) AS n FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id WHERE m.enabled = 1 AND p.enabled = 1")
+      },
+      providers: providers.map(safeProvider),
+      models,
+      settings: {
+        platformName: getSetting("platform_name", "NOVA AI STUDIO 2.0"),
+        logoUrl: getSetting("platform_logo_url", ""),
+        defaultTheme: getSetting("default_theme", "dark"),
+        registrationEnabled: getSetting("registration_enabled", "true") === "true",
+        systemPrompt: getSetting("system_prompt", ""),
+        temperature: Number(getSetting("temperature", "0.7")),
+        maxUploadMb: Number(getSetting("max_upload_mb", "25"))
+      },
+      integrations: {
+        oauth: oauthAvailability(),
+        githubConnect: Boolean(process.env.GITHUB_CONNECT_CLIENT_ID && process.env.GITHUB_CONNECT_CLIENT_SECRET)
+      },
+      limits: LIMITS,
+      usage: db.prepare(
+        `SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS requests,
+                  COALESCE(SUM(tokens_in), 0) AS tokens_in, COALESCE(SUM(tokens_out), 0) AS tokens_out,
+                  COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS failures
+           FROM usage_events WHERE created_at >= ? GROUP BY day ORDER BY day DESC LIMIT 14`
+      ).all(new Date(Date.now() - 14 * 864e5).toISOString())
+    });
+  })
+);
+var providerSchema = z4.object({
+  kind: z4.enum(["openai", "openai_compatible", "anthropic", "gemini"]),
+  name: z4.string().min(1).max(80),
+  baseUrl: z4.string().max(500).optional().nullable(),
+  apiKey: z4.string().max(500).optional().nullable(),
+  enabled: z4.boolean().optional()
+});
+adminRouter.post(
+  "/providers",
+  asyncRoute(async (req, res) => {
+    const parsed = providerSchema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Provider name and kind are required", "invalid_input");
+    if (!PROVIDER_KINDS.includes(parsed.data.kind)) fail(400, "Unsupported provider kind", "invalid_kind");
+    const id = newId("prv");
+    const now = nowIso();
+    db.prepare(
+      `INSERT INTO ai_providers (id, kind, name, base_url, api_key_enc, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      parsed.data.kind,
+      parsed.data.name.trim(),
+      parsed.data.baseUrl?.trim() || null,
+      parsed.data.apiKey ? encryptSecret(parsed.data.apiKey.trim()) : null,
+      parsed.data.enabled === false ? 0 : 1,
+      now,
+      now
+    );
+    res.status(201).json({ provider: safeProvider(providerRow(id)) });
+  })
+);
+adminRouter.patch(
+  "/providers/:id",
+  asyncRoute(async (req, res) => {
+    const existing = providerRow(String(req.params.id));
+    const parsed = providerSchema.partial().safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Invalid provider update", "invalid_input");
+    const nextKey = parsed.data.apiKey === void 0 ? existing.api_key_enc : parsed.data.apiKey ? encryptSecret(parsed.data.apiKey.trim()) : null;
+    db.prepare("UPDATE ai_providers SET name = ?, base_url = ?, api_key_enc = ?, enabled = ?, kind = ?, updated_at = ? WHERE id = ?").run(
+      parsed.data.name?.trim() || existing.name,
+      parsed.data.baseUrl === void 0 ? existing.base_url : parsed.data.baseUrl?.trim() || null,
+      nextKey,
+      parsed.data.enabled === void 0 ? existing.enabled : parsed.data.enabled ? 1 : 0,
+      parsed.data.kind ?? existing.kind,
+      nowIso(),
+      existing.id
+    );
+    res.json({ provider: safeProvider(providerRow(existing.id)) });
+  })
+);
+adminRouter.delete(
+  "/providers/:id",
+  asyncRoute(async (req, res) => {
+    const existing = providerRow(String(req.params.id));
+    db.prepare("DELETE FROM ai_providers WHERE id = ?").run(existing.id);
+    res.json({ ok: true });
+  })
+);
+adminRouter.post(
+  "/providers/:id/test",
+  asyncRoute(async (req, res) => {
+    const existing = providerRow(String(req.params.id));
+    const apiKey = decryptSecret(existing.api_key_enc);
+    if (!apiKey) fail(400, "This provider has no API key yet", "missing_key");
+    try {
+      const models = await listProviderModels({ kind: existing.kind, baseUrl: existing.base_url, apiKey, name: existing.name });
+      db.prepare("UPDATE ai_providers SET updated_at = ? WHERE id = ?").run(nowIso(), existing.id);
+      res.json({ ok: true, modelCount: models.length, models: models.slice(0, 200) });
+    } catch (err) {
+      const message = err instanceof ProviderError ? err.message : err instanceof Error ? err.message : "Provider test failed";
+      logError("admin.provider_test", message, { provider: existing.name }, req.user.id);
+      fail(502, message, "provider_test_failed");
+    }
+  })
+);
+var modelSchema = z4.object({
+  modelId: z4.string().min(1).max(200),
+  displayName: z4.string().min(1).max(120),
+  contextWindow: z4.number().int().min(1e3).max(2e6).optional(),
+  maxOutput: z4.number().int().min(256).max(2e5).optional(),
+  enabled: z4.boolean().optional()
+});
+adminRouter.post(
+  "/providers/:id/models",
+  asyncRoute(async (req, res) => {
+    const provider = providerRow(String(req.params.id));
+    const parsed = modelSchema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Model id and display name are required", "invalid_input");
+    const existing = db.prepare("SELECT id FROM ai_models WHERE provider_id = ? AND model_id = ?").get(provider.id, parsed.data.modelId.trim());
+    if (existing) fail(409, "This model already exists for the provider", "model_exists");
+    const id = newId("mdl");
+    const isFirst = db.prepare("SELECT COUNT(*) AS n FROM ai_models").get().n === 0;
+    db.prepare(
+      `INSERT INTO ai_models (id, provider_id, model_id, display_name, enabled, context_window, max_output, is_default, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      provider.id,
+      parsed.data.modelId.trim(),
+      parsed.data.displayName.trim(),
+      parsed.data.enabled === false ? 0 : 1,
+      parsed.data.contextWindow ?? 128e3,
+      parsed.data.maxOutput ?? 8192,
+      isFirst ? 1 : 0,
+      nowIso()
+    );
+    res.status(201).json({ model: db.prepare("SELECT * FROM ai_models WHERE id = ?").get(id) });
+  })
+);
+adminRouter.patch(
+  "/models/:id",
+  asyncRoute(async (req, res) => {
+    const row = db.prepare("SELECT * FROM ai_models WHERE id = ?").get(String(req.params.id));
+    if (!row) fail(404, "Model not found", "model_not_found");
+    const parsed = modelSchema.partial().safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Invalid model update", "invalid_input");
+    db.prepare("UPDATE ai_models SET display_name = ?, enabled = ?, context_window = ?, max_output = ? WHERE id = ?").run(
+      parsed.data.displayName?.trim() || row.display_name,
+      parsed.data.enabled === void 0 ? row.enabled : parsed.data.enabled ? 1 : 0,
+      parsed.data.contextWindow ?? row.context_window,
+      parsed.data.maxOutput ?? row.max_output,
+      row.id
+    );
+    res.json({ model: db.prepare("SELECT * FROM ai_models WHERE id = ?").get(row.id) });
+  })
+);
+adminRouter.delete(
+  "/models/:id",
+  asyncRoute(async (req, res) => {
+    db.prepare("DELETE FROM ai_models WHERE id = ?").run(String(req.params.id));
+    res.json({ ok: true });
+  })
+);
+adminRouter.post(
+  "/models/:id/default",
+  asyncRoute(async (req, res) => {
+    const row = db.prepare("SELECT id FROM ai_models WHERE id = ?").get(String(req.params.id));
+    if (!row) fail(404, "Model not found", "model_not_found");
+    const tx = db.transaction(() => {
+      db.prepare("UPDATE ai_models SET is_default = 0").run();
+      db.prepare("UPDATE ai_models SET is_default = 1 WHERE id = ?").run(String(req.params.id));
+    });
+    tx();
+    res.json({ ok: true });
+  })
+);
+var settingsSchema = z4.object({
+  platformName: z4.string().min(1).max(80).optional(),
+  logoUrl: z4.string().max(2e3).optional(),
+  defaultTheme: z4.enum(["dark", "light"]).optional(),
+  registrationEnabled: z4.boolean().optional(),
+  systemPrompt: z4.string().max(8e3).optional(),
+  temperature: z4.number().min(0).max(2).optional(),
+  maxUploadMb: z4.number().min(1).max(200).optional()
+});
+adminRouter.patch(
+  "/settings",
+  asyncRoute(async (req, res) => {
+    const parsed = settingsSchema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, parsed.error.issues[0]?.message ?? "Invalid settings", "invalid_input");
+    const data = parsed.data;
+    const tx = db.transaction(() => {
+      if (data.platformName !== void 0) setSetting("platform_name", data.platformName.trim());
+      if (data.logoUrl !== void 0) setSetting("platform_logo_url", data.logoUrl.trim());
+      if (data.defaultTheme !== void 0) setSetting("default_theme", data.defaultTheme);
+      if (data.registrationEnabled !== void 0) setSetting("registration_enabled", data.registrationEnabled ? "true" : "false");
+      if (data.systemPrompt !== void 0) setSetting("system_prompt", data.systemPrompt);
+      if (data.temperature !== void 0) setSetting("temperature", String(data.temperature));
+      if (data.maxUploadMb !== void 0) setSetting("max_upload_mb", String(data.maxUploadMb));
+    });
+    tx();
+    res.json({ settings: publicSettings(), admin: { systemPrompt: getSetting("system_prompt"), temperature: Number(getSetting("temperature", "0.7")) } });
+  })
+);
+adminRouter.get(
+  "/users",
+  asyncRoute(async (req, res) => {
+    const limit = clamp(Number(req.query.limit ?? 25), 1, 100);
+    const offset = Math.max(0, Number(req.query.offset ?? 0) || 0);
+    const search = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    const rows = db.prepare(
+      `SELECT u.id, u.email, u.username, u.role, u.avatar_url, u.locale, u.theme, u.created_at,
+                (SELECT COUNT(*) FROM projects p WHERE p.owner_id = u.id) AS projects,
+                (SELECT COUNT(*) FROM conversations c WHERE c.owner_id = u.id) AS conversations
+         FROM users u ${search ? "WHERE u.email LIKE ? OR u.username LIKE ?" : ""}
+         ORDER BY u.created_at ASC LIMIT ? OFFSET ?`
+    ).all(...search ? [`%${search}%`, `%${search}%`, limit, offset] : [limit, offset]);
+    const total = db.prepare("SELECT COUNT(*) AS n FROM users").get().n;
+    res.json({ users: rows, total, limit, offset });
+  })
+);
+adminRouter.patch(
+  "/users/:id",
+  asyncRoute(async (req, res) => {
+    const schema = z4.object({ role: z4.enum(["owner", "admin", "user"]) });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "A valid role is required", "invalid_input");
+    const target = db.prepare("SELECT id, role FROM users WHERE id = ?").get(String(req.params.id));
+    if (!target) fail(404, "User not found", "user_not_found");
+    if (req.user.role !== "owner") fail(403, "Only the platform owner can change roles", "forbidden");
+    if (target.role === "owner") fail(400, "The platform owner role cannot be changed", "protected_owner");
+    if (parsed.data.role === "owner") fail(400, "Only the first registered account can hold the owner role", "protected_owner");
+    db.prepare("UPDATE users SET role = ?, updated_at = ? WHERE id = ?").run(parsed.data.role, nowIso(), target.id);
+    res.json({ ok: true });
+  })
+);
+adminRouter.delete(
+  "/users/:id",
+  asyncRoute(async (req, res) => {
+    if (req.user.role !== "owner") fail(403, "Only the platform owner can delete accounts", "forbidden");
+    const target = db.prepare("SELECT id, role FROM users WHERE id = ?").get(String(req.params.id));
+    if (!target) fail(404, "User not found", "user_not_found");
+    if (target.role === "owner") fail(400, "The platform owner account cannot be deleted", "protected_owner");
+    db.prepare("DELETE FROM users WHERE id = ?").run(target.id);
+    res.json({ ok: true });
+  })
+);
+adminRouter.get(
+  "/logs",
+  asyncRoute(async (req, res) => {
+    const limit = clamp(Number(req.query.limit ?? 50), 1, 200);
+    const rows = db.prepare("SELECT * FROM error_logs ORDER BY created_at DESC LIMIT ?").all(limit);
+    res.json({ logs: rows });
+  })
+);
+adminRouter.get(
+  "/status",
+  asyncRoute(async (req, res) => {
+    let dbOk = true;
+    try {
+      db.prepare("SELECT 1").get();
+    } catch {
+      dbOk = false;
+    }
+    const enabledModels = db.prepare("SELECT COUNT(*) AS n FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id WHERE m.enabled = 1 AND p.enabled = 1").get().n;
+    res.json({
+      db: dbOk ? "ok" : "error",
+      uptimeSeconds: Math.round(process.uptime()),
+      memoryMb: Math.round(process.memoryUsage().rss / 1024 / 1024),
+      enabledModels,
+      admin: isAdmin(req.user),
+      node: process.version
+    });
+  })
+);
+
+// server/routes/github.ts
+init_db();
+init_auth();
+import { Router as Router5 } from "express";
+import { z as z5 } from "zod";
+init_crypto();
+init_env();
+var githubRouter = Router5();
+var CONNECT_COOKIE = "nova_gh_state";
+var API = "https://api.github.com";
+function connectCredentials() {
+  const clientId = process.env.GITHUB_CONNECT_CLIENT_ID || "";
+  const clientSecret = process.env.GITHUB_CONNECT_CLIENT_SECRET || "";
+  return clientId && clientSecret ? { clientId, clientSecret } : null;
+}
+function baseUrl2(req) {
+  const proto = String(req.headers["x-forwarded-proto"]?.split(",")[0] ?? req.protocol ?? "https").trim();
+  const host = String(req.headers["x-forwarded-host"]?.split(",")[0] ?? req.get("host") ?? "").trim();
+  return `${proto}://${host}`;
+}
+function connectionFor(userId) {
+  return db.prepare("SELECT * FROM github_connections WHERE user_id = ?").get(userId);
+}
+async function githubFetch(token, path6, init) {
+  const response = await fetch(`${API}${path6}`, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "nova-ai-studio",
+      ...init?.headers ?? {}
+    }
+  });
+  if (response.status === 401) throw Object.assign(new Error("GitHub rejected the stored token. Reconnect your GitHub account."), { status: 401 });
+  if (response.status === 403 || response.status === 429) {
+    const remaining = response.headers.get("x-ratelimit-remaining");
+    throw Object.assign(
+      new Error(remaining === "0" ? "GitHub API rate limit reached. Please retry later." : "GitHub denied access to this resource."),
+      { status: 429 }
+    );
+  }
+  if (response.status === 404) throw Object.assign(new Error("Repository or path not found, or your account cannot access it."), { status: 404 });
+  if (!response.ok) throw Object.assign(new Error(`GitHub request failed (${response.status})`), { status: 502 });
+  return response;
+}
+githubRouter.get(
+  "/github/status",
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const connection = connectionFor(req.user.id);
+    res.json({
+      configured: Boolean(connectCredentials()),
+      connected: Boolean(connection),
+      login: connection?.login ?? null,
+      scope: connection?.scope ?? null,
+      connectedAt: connection?.connected_at ?? null
+    });
+  })
+);
+githubRouter.get(
+  "/github/connect",
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const credentials = connectCredentials();
+    if (!credentials) {
+      fail(
+        503,
+        "GitHub repository import is not configured. An administrator must set GITHUB_CONNECT_CLIENT_ID and GITHUB_CONNECT_CLIENT_SECRET with callback URL /api/github/callback.",
+        "github_not_configured"
+      );
+    }
+    const state = randomToken(16);
+    res.setHeader("Set-Cookie", `${CONNECT_COOKIE}=${state}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${process.env.NODE_ENV === "production" ? "; Secure" : ""}`);
+    const url = `https://github.com/login/oauth/authorize?${new URLSearchParams({
+      client_id: credentials.clientId,
+      redirect_uri: `${baseUrl2(req)}/api/github/callback`,
+      scope: "repo read:user",
+      state
+    })}`;
+    res.json({ authorizeUrl: url });
+  })
+);
+githubRouter.get(
+  "/github/callback",
+  asyncRoute(async (req, res) => {
+    const credentials = connectCredentials();
+    if (!credentials) {
+      res.redirect("/?github=not_configured");
+      return;
+    }
+    const cookieHeader = req.headers.cookie ?? "";
+    const cookieState = new RegExp(`${CONNECT_COOKIE}=([^;]+)`).exec(cookieHeader)?.[1];
+    const state = String(req.query.state ?? "");
+    if (!cookieState || cookieState !== state) {
+      res.redirect("/?github=invalid_state");
+      return;
+    }
+    const code = String(req.query.code ?? "");
+    if (!code) {
+      res.redirect("/?github=denied");
+      return;
+    }
+    const { sessionUser: sessionUser2 } = await Promise.resolve().then(() => (init_auth(), auth_exports));
+    const token = /nova_session=([^;]+)/.exec(cookieHeader)?.[1];
+    const session = sessionUser2(token ? decodeURIComponent(token) : void 0);
+    if (!session) {
+      res.redirect("/?github=signin_required");
+      return;
+    }
+    try {
+      const tokenResponse = await fetch("https://github.com/login/oauth/access_token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          code,
+          client_id: credentials.clientId,
+          client_secret: credentials.clientSecret,
+          redirect_uri: `${baseUrl2(req)}/api/github/callback`
+        })
+      });
+      const data = await tokenResponse.json();
+      if (!data.access_token) throw new Error(data.error_description || "GitHub did not return an access token");
+      const profileResponse = await githubFetch(data.access_token, "/user");
+      const profile = await profileResponse.json();
+      db.prepare(
+        `INSERT INTO github_connections (user_id, login, access_token_enc, scope, connected_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET login = excluded.login, access_token_enc = excluded.access_token_enc,
+           scope = excluded.scope, connected_at = excluded.connected_at`
+      ).run(session.user.id, profile.login, encryptSecret(data.access_token), data.scope ?? null, nowIso());
+      res.setHeader("Set-Cookie", `${CONNECT_COOKIE}=; Path=/; Max-Age=0`);
+      res.redirect("/?github=connected");
+    } catch (err) {
+      logError("github.connect", err instanceof Error ? err.message : String(err), null, session.user.id);
+      res.redirect(`/?github=error&message=${encodeURIComponent(err instanceof Error ? err.message : "unknown error")}`);
+    }
+  })
+);
+githubRouter.delete(
+  "/github/connection",
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    db.prepare("DELETE FROM github_connections WHERE user_id = ?").run(req.user.id);
+    res.json({ ok: true });
+  })
+);
+githubRouter.get(
+  "/github/repos",
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const connection = connectionFor(req.user.id);
+    if (!connection) fail(400, "Connect your GitHub account first", "github_not_connected");
+    const token = decryptSecret(connection.access_token_enc);
+    if (!token) fail(400, "The stored GitHub token cannot be decrypted. Reconnect your account.", "github_token_invalid");
+    const page = clamp(Number(req.query.page ?? 1), 1, 50);
+    const search = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    const path6 = search ? `/search/repositories?q=${encodeURIComponent(`${search} user:${connection.login}`)}&per_page=30&page=${page}` : `/user/repos?per_page=30&page=${page}&sort=updated&affiliation=owner,collaborator,organization_member`;
+    const response = await githubFetch(token, path6);
+    const payload = await response.json();
+    const items = Array.isArray(payload) ? payload : payload.items ?? [];
+    res.json({
+      page,
+      repos: items.map((repo) => ({
+        id: repo.id,
+        name: repo.name,
+        fullName: repo.full_name,
+        owner: repo.owner?.login ?? "",
+        private: Boolean(repo.private),
+        defaultBranch: repo.default_branch,
+        description: repo.description,
+        updatedAt: repo.updated_at,
+        language: repo.language,
+        sizeKb: repo.size
+      }))
+    });
+  })
+);
+githubRouter.get(
+  "/github/repos/:owner/:repo/tree",
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const connection = connectionFor(req.user.id);
+    if (!connection) fail(400, "Connect your GitHub account first", "github_not_connected");
+    const token = decryptSecret(connection.access_token_enc);
+    if (!token) fail(400, "The stored GitHub token cannot be decrypted. Reconnect your account.", "github_token_invalid");
+    const { owner, repo } = req.params;
+    const ref = typeof req.query.ref === "string" && req.query.ref ? req.query.ref : void 0;
+    let branch = ref;
+    if (!branch) {
+      const repoResponse = await githubFetch(token, `/repos/${owner}/${repo}`);
+      branch = (await repoResponse.json()).default_branch;
+    }
+    const treeResponse = await githubFetch(token, `/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`);
+    const tree = await treeResponse.json();
+    const files = tree.tree.filter((entry) => entry.type === "blob");
+    res.json({
+      ref: branch,
+      truncated: tree.truncated,
+      total: files.length,
+      files: files.slice(0, LIMITS.maxGithubFiles).map((file) => ({ path: file.path, size: file.size ?? 0 }))
+    });
+  })
+);
+var importSchema = z5.object({
+  owner: z5.string().min(1).max(120),
+  repo: z5.string().min(1).max(200),
+  ref: z5.string().max(200).optional(),
+  paths: z5.array(z5.string().max(400)).max(5e3).optional(),
+  name: z5.string().max(120).optional()
+});
+var BINARY_EXT = /* @__PURE__ */ new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "ico",
+  "bmp",
+  "tiff",
+  "psd",
+  "mp4",
+  "mov",
+  "avi",
+  "mkv",
+  "webm",
+  "mp3",
+  "wav",
+  "ogg",
+  "woff",
+  "woff2",
+  "ttf",
+  "otf",
+  "eot",
+  "zip",
+  "gz",
+  "tar",
+  "rar",
+  "7z",
+  "pdf",
+  "exe",
+  "dll",
+  "so",
+  "dylib",
+  "class",
+  "jar",
+  "bin",
+  "dat",
+  "sqlite",
+  "db",
+  "node",
+  "wasm"
+]);
+var SKIP_SEGMENTS = /* @__PURE__ */ new Set([".git", "node_modules", ".next", "dist", "build", ".cache", "vendor", "coverage", "__pycache__", ".venv", "venv"]);
+function shouldSkip(filePath) {
+  const segments = filePath.split("/");
+  if (segments.some((segment) => SKIP_SEGMENTS.has(segment))) return true;
+  const ext = filePath.split(".").pop()?.toLowerCase() ?? "";
+  return BINARY_EXT.has(ext);
+}
+githubRouter.post(
+  "/github/import",
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const connection = connectionFor(req.user.id);
+    if (!connection) fail(400, "Connect your GitHub account first", "github_not_connected");
+    const token = decryptSecret(connection.access_token_enc);
+    if (!token) fail(400, "The stored GitHub token cannot be decrypted. Reconnect your account.", "github_token_invalid");
+    const parsed = importSchema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "A repository owner and name are required", "invalid_input");
+    const { owner, repo } = parsed.data;
+    const projectId = newId("prj");
+    const jobId = newId("imp");
+    const now = nowIso();
+    const projectName = parsed.data.name?.trim() || `${owner}/${repo}`.slice(0, 120);
+    db.prepare(
+      `INSERT INTO projects (id, owner_id, name, description, template, preview_path, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'github', 'index.html', ?, ?)`
+    ).run(projectId, req.user.id, projectName, `Imported from GitHub ${owner}/${repo}`, now, now);
+    db.prepare(
+      `INSERT INTO import_jobs (id, owner_id, kind, status, progress, total, message, project_id, created_at, updated_at)
+       VALUES (?, ?, 'github', 'queued', 0, 0, 'Queued', ?, ?, ?)`
+    ).run(jobId, req.user.id, projectId, now, now);
+    res.status(202).json({ jobId, projectId });
+    void runImport({
+      jobId,
+      projectId,
+      owner,
+      repo,
+      ref: parsed.data.ref,
+      paths: parsed.data.paths,
+      token,
+      userId: req.user.id
+    });
+  })
+);
+githubRouter.get(
+  "/github/import/:jobId",
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const job = db.prepare("SELECT * FROM import_jobs WHERE id = ? AND owner_id = ?").get(req.params.jobId, req.user.id);
+    if (!job) fail(404, "Import job not found", "job_not_found");
+    res.json({ job });
+  })
+);
+async function runImport(args) {
+  const update = (fields) => {
+    db.prepare(
+      `UPDATE import_jobs SET status = COALESCE(?, status), progress = COALESCE(?, progress), total = COALESCE(?, total),
+       message = COALESCE(?, message), updated_at = ? WHERE id = ?`
+    ).run(fields.status ?? null, fields.progress ?? null, fields.total ?? null, fields.message ?? null, nowIso(), args.jobId);
+  };
+  try {
+    update({ status: "running", message: "Reading repository tree" });
+    let ref = args.ref;
+    if (!ref) {
+      const repoResponse = await githubFetch(args.token, `/repos/${args.owner}/${args.repo}`);
+      ref = (await repoResponse.json()).default_branch;
+    }
+    const treeResponse = await githubFetch(args.token, `/repos/${args.owner}/${args.repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`);
+    const tree = await treeResponse.json();
+    const selectedPaths = args.paths && args.paths.length > 0 ? new Set(args.paths.map((p) => p.replace(/^\/+/, ""))) : null;
+    let candidates = tree.tree.filter((entry) => entry.type === "blob" && !shouldSkip(entry.path));
+    if (selectedPaths) candidates = candidates.filter((entry) => selectedPaths.has(entry.path));
+    let totalBytes = 0;
+    const accepted = [];
+    for (const entry of candidates) {
+      const size = entry.size ?? 0;
+      if (size > LIMITS.maxGithubFileBytes) continue;
+      if (totalBytes + size > LIMITS.maxGithubRepoBytes) break;
+      if (accepted.length >= LIMITS.maxGithubFiles) break;
+      totalBytes += size;
+      accepted.push({ path: entry.path, sha: entry.sha, size });
+    }
+    update({ total: accepted.length, message: `Importing ${accepted.length} files` });
+    let imported = 0;
+    const concurrency = 5;
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < accepted.length) {
+        const index = cursor;
+        cursor += 1;
+        const entry = accepted[index];
+        try {
+          const blobResponse = await githubFetch(args.token, `/repos/${args.owner}/${args.repo}/git/blobs/${entry.sha}`, {
+            headers: { Accept: "application/vnd.github.raw" }
+          });
+          const content = await blobResponse.text();
+          upsertProjectFile(args.projectId, sanitizeRelPath(entry.path), content);
+        } catch (err) {
+          logError("github.import_file", err instanceof Error ? err.message : String(err), { path: entry.path }, args.userId);
+        }
+        imported += 1;
+        if (imported % 5 === 0 || imported === accepted.length) update({ progress: imported });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, accepted.length || 1) }, worker));
+    const files = listProjectFiles(args.projectId);
+    const preview = files.find((file) => file.path === "index.html")?.path ?? files.find((file) => file.path.endsWith(".html"))?.path ?? files.find((file) => file.path === "README.md")?.path ?? "index.html";
+    db.prepare("UPDATE projects SET preview_path = ?, updated_at = ? WHERE id = ?").run(preview, nowIso(), args.projectId);
+    update({
+      status: "complete",
+      progress: imported,
+      total: accepted.length,
+      message: `Imported ${imported} of ${accepted.length} files`
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Import failed";
+    logError("github.import", message, { owner: args.owner, repo: args.repo }, args.userId);
+    update({ status: "error", message });
+  }
+}
+
+// server/routes/uploads.ts
+init_db();
+init_auth();
+import { Router as Router6 } from "express";
+import multer from "multer";
+import fs4 from "node:fs";
+import path4 from "node:path";
+init_crypto();
+init_env();
+var uploadsRouter = Router6();
+uploadsRouter.use(requireAuth);
+var storage = multer.diskStorage({
+  destination: (_req, _file, callback) => {
+    fs4.mkdir(UPLOAD_DIR, { recursive: true }, (err) => callback(err, UPLOAD_DIR));
+  },
+  filename: (_req, file, callback) => {
+    const ext = path4.extname(file.originalname).toLowerCase().replace(/[^.a-z0-9]/g, "").slice(0, 10);
+    callback(null, `${Date.now().toString(36)}-${randomToken(8)}${ext}`);
+  }
+});
+var upload = multer({
+  storage,
+  limits: { fileSize: LIMITS.maxUploadBytes, files: 8 },
+  fileFilter: (_req, file, callback) => {
+    const blocked = /\.(exe|dll|bat|cmd|sh|msi|com|scr)$/i.test(file.originalname);
+    if (blocked) {
+      callback(new Error("Executable files are not allowed"));
+      return;
+    }
+    callback(null, true);
+  }
+});
+function classify(mime, filename) {
+  if (mime.startsWith("image/")) return "image";
+  if (mime.startsWith("video/")) return "video";
+  if (mime.startsWith("audio/")) return "audio";
+  if (/zip|x-tar|gzip|compressed/.test(mime)) return "archive";
+  const ext = filename.split(".").pop()?.toLowerCase() ?? "";
+  if (["ts", "tsx", "js", "jsx", "json", "css", "scss", "html", "py", "rb", "go", "rs", "java", "php", "sql", "sh", "yml", "yaml", "toml"].includes(ext)) return "code";
+  if (["pdf", "doc", "docx", "txt", "md", "csv", "rtf", "ppt", "pptx", "xls", "xlsx"].includes(ext) || mime.startsWith("text/")) return "document";
+  return "other";
+}
+uploadsRouter.post(
+  "/uploads",
+  (req, res, next) => {
+    upload.array("files", 8)(req, res, (err) => {
+      if (err) {
+        const message = err instanceof Error ? err.message : "Upload failed";
+        const tooLarge = /File too large/i.test(message);
+        fail(tooLarge ? 413 : 400, tooLarge ? `Files must be ${humanBytes(LIMITS.maxUploadBytes)} or smaller` : message, "upload_rejected");
+      }
+      next();
+    });
+  },
+  asyncRoute(async (req, res) => {
+    const files = req.files ?? [];
+    if (files.length === 0) fail(400, "No files were uploaded", "no_files");
+    const projectId = typeof req.body?.projectId === "string" && req.body.projectId ? req.body.projectId : null;
+    const conversationId = typeof req.body?.conversationId === "string" && req.body.conversationId ? req.body.conversationId : null;
+    if (projectId) {
+      const project = db.prepare("SELECT id FROM projects WHERE id = ? AND owner_id = ?").get(projectId, req.user.id);
+      if (!project) fail(404, "Project not found", "project_not_found");
+    }
+    if (conversationId) {
+      const conversation = db.prepare("SELECT id FROM conversations WHERE id = ? AND owner_id = ?").get(conversationId, req.user.id);
+      if (!conversation) fail(404, "Conversation not found", "conversation_not_found");
+    }
+    const stored = files.map((file) => {
+      const id = newId("upl");
+      const kind = classify(file.mimetype || "application/octet-stream", file.originalname);
+      db.prepare(
+        `INSERT INTO uploads (id, owner_id, project_id, conversation_id, filename, stored_name, mime, size, kind, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        id,
+        req.user.id,
+        projectId,
+        conversationId,
+        path4.basename(file.originalname).slice(0, 200),
+        file.filename,
+        file.mimetype || "application/octet-stream",
+        file.size,
+        kind,
+        nowIso()
+      );
+      return {
+        id,
+        filename: path4.basename(file.originalname),
+        mime: file.mimetype,
+        size: file.size,
+        kind,
+        url: `/api/media/${id}`
+      };
+    });
+    res.status(201).json({ uploads: stored, limitBytes: LIMITS.maxUploadBytes });
+  })
+);
+uploadsRouter.get(
+  "/uploads",
+  asyncRoute(async (req, res) => {
+    const limit = clamp(Number(req.query.limit ?? 30), 1, 100);
+    const offset = Math.max(0, Number(req.query.offset ?? 0) || 0);
+    const rows = db.prepare("SELECT id, filename, mime, size, kind, project_id, conversation_id, created_at FROM uploads WHERE owner_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?").all(req.user.id, limit, offset);
+    const total = db.prepare("SELECT COUNT(*) AS n FROM uploads WHERE owner_id = ?").get(req.user.id).n;
+    res.json({ uploads: rows, total, limitBytes: LIMITS.maxUploadBytes });
+  })
+);
+uploadsRouter.delete(
+  "/uploads/:id",
+  asyncRoute(async (req, res) => {
+    const row = db.prepare("SELECT * FROM uploads WHERE id = ? AND owner_id = ?").get(String(req.params.id), req.user.id);
+    if (!row) fail(404, "File not found", "upload_not_found");
+    db.prepare("DELETE FROM uploads WHERE id = ?").run(row.id);
+    try {
+      fs4.unlinkSync(path4.join(UPLOAD_DIR, row.stored_name));
+    } catch {
+    }
+    res.json({ ok: true });
+  })
+);
+uploadsRouter.post(
+  "/uploads/:id/import-to-project",
+  asyncRoute(async (req, res) => {
+    const row = db.prepare("SELECT * FROM uploads WHERE id = ? AND owner_id = ?").get(String(req.params.id), req.user.id);
+    if (!row) fail(404, "File not found", "upload_not_found");
+    const projectId = typeof req.body?.projectId === "string" ? req.body.projectId : row.project_id;
+    if (!projectId) fail(400, "A target project is required", "project_required");
+    const project = db.prepare("SELECT id, owner_id FROM projects WHERE id = ?").get(projectId);
+    if (!project || project.owner_id !== req.user.id && req.user.role === "user") fail(404, "Project not found", "project_not_found");
+    if (row.kind !== "code" && row.kind !== "document") fail(400, "Only text-based files can be added to a project", "unsupported_file");
+    const content = fs4.readFileSync(path4.join(UPLOAD_DIR, row.stored_name), "utf8");
+    const targetPath = sanitizeRelPath(String(req.body?.path ?? row.filename));
+    const result = upsertProjectFile(project.id, targetPath, content);
+    db.prepare("UPDATE uploads SET project_id = ? WHERE id = ?").run(project.id, row.id);
+    res.json({ file: result });
+  })
+);
+
+// server/index.ts
+fs5.mkdirSync(DATA_DIR, { recursive: true });
+fs5.mkdirSync(UPLOAD_DIR, { recursive: true });
+migrate();
+seedSettings();
+var app = express();
+app.disable("x-powered-by");
+app.set("trust proxy", 1);
+app.use(
+  helmet({
+    contentSecurityPolicy: false,
+    crossOriginEmbedderPolicy: false,
+    crossOriginResourcePolicy: { policy: "cross-origin" }
+  })
+);
+app.use(compression());
+app.use(express.json({ limit: "2mb" }));
+app.use(express.urlencoded({ extended: false, limit: "256kb" }));
+app.use(attachUser);
+app.get("/api/health", (_req, res) => {
+  res.json({ ok: true, time: (/* @__PURE__ */ new Date()).toISOString() });
+});
+app.get("/api/bootstrap", (req, res) => {
+  const settings = publicSettings();
+  res.json({
+    settings,
+    platform: {
+      name: settings.platformName,
+      logoUrl: settings.logoUrl,
+      defaultTheme: settings.defaultTheme,
+      registrationEnabled: settings.registrationEnabled,
+      maxUploadMb: settings.maxUploadMb
+    },
+    oauth: oauthAvailability(),
+    user: req.user
+  });
+});
+app.use("/api/auth", authRouter);
+app.use("/api", oauthRouter);
+app.use("/api", chatRouter);
+app.use("/api", projectsRouter);
+app.use("/api/admin", adminRouter);
+app.use("/api", githubRouter);
+app.use("/api", uploadsRouter);
+app.use("/api", (_req, res) => {
+  res.status(404).json({ error: "Endpoint not found", code: "not_found" });
+});
+if (fs5.existsSync(CLIENT_DIR)) {
+  app.use(
+    "/assets",
+    express.static(path5.join(CLIENT_DIR, "assets"), { immutable: true, maxAge: "1y", fallthrough: true })
+  );
+  app.use(express.static(CLIENT_DIR, { index: false, maxAge: "1h" }));
+  app.get("/*splat", (req, res, next) => {
+    if (req.path.startsWith("/api/")) {
+      next();
+      return;
+    }
+    res.sendFile(path5.join(CLIENT_DIR, "index.html"));
+  });
+} else {
+  app.get("/", (_req, res) => {
+    res.status(200).type("text/plain").send("NOVA AI STUDIO API is running. Build the client with `npm run build` to serve the web interface.");
+  });
+}
+app.use((err, req, res, _next) => {
+  if (err instanceof ApiError) {
+    res.status(err.status).json({ error: err.message, code: err.code });
+    return;
+  }
+  const message = err instanceof Error ? err.message : "Unexpected server error";
+  const status = typeof err?.status === "number" ? err.status : 500;
+  if (status >= 500) logError("server.error", message, { path: req.path }, req.user?.id ?? null);
+  res.status(status >= 400 && status < 600 ? status : 500).json({ error: status >= 500 ? "Unexpected server error" : message, code: "server_error" });
+});
+var server = app.listen(PORT, "0.0.0.0", () => {
+  const enabledModels = db.prepare("SELECT COUNT(*) AS n FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id WHERE m.enabled = 1 AND p.enabled = 1").get().n;
+  console.log(
+    `[nova] listening on 0.0.0.0:${PORT} (${IS_PROD ? "production" : "development"}) \xB7 platform="${getSetting("platform_name", "NOVA AI STUDIO 2.0")}" \xB7 enabled models=${enabledModels}`
+  );
+});
+function shutdown(signal) {
+  console.log(`[nova] ${signal} received, closing server`);
+  server.close(() => {
+    try {
+      db.close();
+    } catch {
+    }
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 8e3).unref();
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
