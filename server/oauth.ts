@@ -315,7 +315,7 @@ oauthRouter.get('/:provider/start', (req, res) => {
   rateLimit(`oauth:${clientIp(req)}`, 30, 60_000);
   const nonce = randomToken(16);
   const state = `${provider.id}.${nonce}`;
-  const redirectUri = `${baseUrl(req)}/api/auth/oauth/${provider.id}/callback`;
+  const redirectUri = `${baseUrl(req)}/api/${provider.id}/callback`;
   res.setHeader(
     'Set-Cookie',
     `${STATE_COOKIE}=${state}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`,
@@ -342,7 +342,7 @@ oauthRouter.get('/:provider/callback', async (req, res) => {
     return;
   }
   try {
-    const redirectUri = `${baseUrl(req)}/api/auth/oauth/${provider.id}/callback`;
+    const redirectUri = `${baseUrl(req)}/api/${provider.id}/callback`;
     const tokens = await provider.exchange(code, redirectUri);
     const profile = await provider.profile(tokens.accessToken);
     const user = upsertOAuthUser(provider.id, profile);
