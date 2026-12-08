@@ -460,6 +460,35 @@ test('only administrators reach admin endpoints and only enabled models are list
   );
 });
 
+test('a project preview is served through a signed token scoped to its owner', async () => {
+  const created = await api('/api/projects', {
+    method: 'POST',
+    cookie: ownerCookie,
+    body: { name: 'preview-check', template: 'landing' },
+  });
+  assert.equal(created.status, 201, created.text);
+  const projectId = created.json.project.id;
+
+  const tokenResponse = await api(`/api/projects/${projectId}/preview-token`, { cookie: ownerCookie });
+  assert.equal(tokenResponse.status, 200, tokenResponse.text);
+  const token = tokenResponse.json.token as string;
+  assert.ok(token && token.includes('.'), 'expected a signed preview token');
+
+  const preview = await fetch(`${BASE}/api/preview/${encodeURIComponent(token)}/${projectId}/index.html`);
+  assert.equal(preview.status, 200, await preview.clone().text());
+  assert.match(preview.headers.get('content-type') ?? '', /text\/html/);
+  assert.match(await preview.text(), /<html/i, 'the preview must serve the project entry file');
+
+  const tampered = await fetch(`${BASE}/api/preview/${encodeURIComponent(`${token}x`)}/${projectId}/index.html`);
+  assert.equal(tampered.status, 403, 'a tampered token must be rejected');
+
+  const anonymous = await fetch(`${BASE}/api/preview/${projectId}/index.html`);
+  assert.equal(anonymous.status, 403, 'the preview must not be reachable without a token');
+
+  const foreign = await api(`/api/projects/${projectId}/preview-token`, { cookie: otherCookie });
+  assert.equal(foreign.status, 404, 'another account must not obtain a preview token');
+});
+
 test('the second account cannot escalate itself to owner or admin', async () => {  const me = await api('/api/auth/me', { cookie: otherCookie });
   assert.equal(me.status, 200);
   assert.equal(me.json.user.role, 'user');
