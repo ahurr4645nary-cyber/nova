@@ -310,12 +310,15 @@ chatRouter.post(
 
     const controller = new AbortController();
     let clientGone = false;
-    req.on('close', () => {
+    // A request 'close' fires as soon as the body is consumed, so listen on the
+    // response instead and only treat a close before completion as a disconnect.
+    const onResponseClose = () => {
       if (!res.writableEnded) {
         clientGone = true;
         controller.abort();
       }
-    });
+    };
+    res.on('close', onResponseClose);
 
     sendEvent('start', {
       conversationId: verified.id,
