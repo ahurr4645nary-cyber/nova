@@ -68,6 +68,13 @@ export interface ModelInfo {
   isDefault: boolean;
 }
 
+export interface ProjectTemplate {
+  key: string;
+  name: string;
+  description: string;
+  files: number;
+}
+
 export interface Project {
   id: string;
   owner_id: string;
