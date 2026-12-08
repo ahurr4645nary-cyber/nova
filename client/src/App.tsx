@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, ApiError } from './api';
 import { AdminPanel } from './AdminPanel';
+import { AuthScreen } from './AuthScreen';
 import { ChatPanel } from './ChatPanel';
 import { I18nProvider, readStoredLocale, useI18n, type Locale } from './i18n';
 import { ProjectsPanel } from './ProjectsPanel';
@@ -80,14 +81,18 @@ export function App() {
   return (
     <I18nProvider initial={locale}>
       <ToastProvider>
-        <Root
-          boot={boot}
-          locale={locale}
-          onLocale={changeLocale}
-          onTheme={changeTheme}
-          onBootReload={loadBoot}
-          onUser={(user) => setBoot({ ...boot, user })}
-        />
+        {boot.user ? (
+          <Root
+            boot={boot}
+            locale={locale}
+            onLocale={changeLocale}
+            onTheme={changeTheme}
+            onBootReload={loadBoot}
+            onUser={(user) => setBoot({ ...boot, user })}
+          />
+        ) : (
+          <AuthScreen boot={boot} onAuthed={() => void loadBoot()} />
+        )}
       </ToastProvider>
     </I18nProvider>
   );
@@ -119,7 +124,8 @@ function Root({ boot, locale, onLocale, onTheme, onBootReload, onUser }: RootPro
   const [modelRef, setModelRef] = useState<string | null>(null);
   const [chatProjectId, setChatProjectId] = useState<string | null>(null);
 
-  const user = boot.user!;
+  const user = boot.user;
+  if (!user) return null;
   const isAdmin = user.role === 'owner' || user.role === 'admin';
 
   const loadConversations = useCallback(async () => {
