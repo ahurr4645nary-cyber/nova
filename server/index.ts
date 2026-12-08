@@ -9,7 +9,7 @@ import { attachUser } from './auth.js';
 import { ApiError } from './util.js';
 import { authRouter } from './routes/auth.js';
 import { chatRouter } from './routes/chat.js';
-import { projectsRouter } from './routes/projects.js';
+import { projectsRouter, previewRouter } from './routes/projects.js';
 import { adminRouter } from './routes/admin.js';
 import { githubRouter } from './routes/github.js';
 import { uploadsRouter } from './routes/uploads.js';
@@ -56,6 +56,7 @@ app.get('/api/bootstrap', (req, res) => {
   });
 });
 
+app.use('/api/preview', previewRouter);
 app.use('/api/auth', authRouter);
 app.use('/api', oauthRouter);
 app.use('/api', chatRouter);
