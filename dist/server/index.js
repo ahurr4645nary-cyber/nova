@@ -223,7 +223,7 @@ var init_db = __esm({
         tokens_out INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS messages_conversation_idx ON messages(conversation_id, created_at, rowid);
+      CREATE INDEX IF NOT EXISTS messages_conversation_idx ON messages(conversation_id, created_at);
       -- Idempotency: one stored user message per client request id per conversation.
       CREATE UNIQUE INDEX IF NOT EXISTS messages_idempotency
         ON messages(conversation_id, client_request_id) WHERE client_request_id IS NOT NULL;
@@ -2007,12 +2007,13 @@ data: ${JSON.stringify(data)}
     };
     const controller = new AbortController();
     let clientGone = false;
-    req.on("close", () => {
+    const onResponseClose = () => {
       if (!res.writableEnded) {
         clientGone = true;
         controller.abort();
       }
-    });
+    };
+    res.on("close", onResponseClose);
     sendEvent("start", {
       conversationId: verified.id,
       userMessageId,
