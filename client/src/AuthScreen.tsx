@@ -161,7 +161,7 @@ export function AuthScreen({ boot, onAuthed }: Props) {
                     required
                     minLength={3}
                     maxLength={32}
-                    pattern="[a-zA-Z0-9_.-]+"
+                    pattern="[a-zA-Z0-9_.\-]+"
                     placeholder="nova-builder"
                   />
                 </label>
