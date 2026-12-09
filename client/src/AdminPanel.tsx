@@ -65,7 +65,7 @@ type Tab = 'overview' | 'providers' | 'models' | 'users' | 'settings' | 'logs';
 
 const KINDS: Provider['kind'][] = ['openai', 'openai_compatible', 'anthropic', 'gemini'];
 
-export function AdminPanel({ me }: { me: User }) {
+export function AdminPanel({ me, onSettingsSaved }: { me: User; onSettingsSaved?: () => void }) {
   const { t, locale } = useI18n();
   const toast = useToast();
 
@@ -252,6 +252,8 @@ export function AdminPanel({ me }: { me: User }) {
       await api.patch('/admin/settings', settings);
       toast.push(t('common.save'), 'success');
       await load();
+      // Refresh the shell so branding (platform name, logo) updates without a hard reload.
+      onSettingsSaved?.();
     } catch (err) {
       toast.push(err instanceof ApiError ? err.message : t('common.error'), 'error');
     } finally {
