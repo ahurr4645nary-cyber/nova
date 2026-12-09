@@ -421,7 +421,7 @@ function Root({ boot, locale, onLocale, onTheme, onBootReload, onUser }: RootPro
           />
         ) : null}
 
-        {view === 'admin' && isAdmin ? <AdminPanel me={user} onSettingsSaved={() => void loadBoot()} /> : null}
+        {view === 'admin' && isAdmin ? <AdminPanel me={user} onSettingsSaved={() => void onBootReload()} /> : null}
       </main>
 
       {sidebarOpen ? <button type="button" className="sidebar-scrim" aria-label={t('common.close')} onClick={() => setSidebarOpen(false)} /> : null}
