@@ -47,6 +47,26 @@ export function App() {
     void loadBoot();
   }, [loadBoot]);
 
+  // Branding: the admin-managed platform name drives the document title and metadata.
+  // This is presentation only — routes, preview URLs and OAuth callback paths are never derived from it.
+  const platformName = boot?.settings.platformName ?? '';
+  useEffect(() => {
+    if (!platformName) return;
+    document.title = platformName;
+    const meta = (attr: 'name' | 'property', key: string, content: string) => {
+      let tag = document.head.querySelector<HTMLMetaElement>(`meta[${attr}="${key}"]`);
+      if (!tag) {
+        tag = document.createElement('meta');
+        tag.setAttribute(attr, key);
+        document.head.appendChild(tag);
+      }
+      tag.setAttribute('content', content);
+    };
+    meta('name', 'description', `${platformName} — AI-powered full-stack application development workspace.`);
+    meta('name', 'application-name', platformName);
+    meta('property', 'og:title', platformName);
+  }, [platformName]);
+
   const changeLocale = useCallback((next: Locale) => {
     setLocale(next);
   }, []);
@@ -401,7 +421,7 @@ function Root({ boot, locale, onLocale, onTheme, onBootReload, onUser }: RootPro
           />
         ) : null}
 
-        {view === 'admin' && isAdmin ? <AdminPanel me={user} /> : null}
+        {view === 'admin' && isAdmin ? <AdminPanel me={user} onSettingsSaved={() => void loadBoot()} /> : null}
       </main>
 
       {sidebarOpen ? <button type="button" className="sidebar-scrim" aria-label={t('common.close')} onClick={() => setSidebarOpen(false)} /> : null}
