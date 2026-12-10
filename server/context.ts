@@ -1,6 +1,7 @@
 import { db, getSetting } from './db.js';
 import { decryptSecret } from './crypto.js';
 import { estimateTokens } from './util.js';
+import { availability, publicModels, resolveCatalogModel, type BlockReason, type CatalogModel, type ListReason } from './aiState.js';
 import type { ChatMessage, ProviderConfig, ProviderKind } from './ai.js';
 
 export interface ResolvedModel {
@@ -16,104 +17,100 @@ export interface ResolvedModel {
   provider: ProviderConfig;
 }
 
-interface ModelRow {
+export interface Caller {
   id: string;
-  provider_id: string;
-  model_id: string;
-  display_name: string;
-  context_window: number;
-  max_output: number;
-  provider_kind: ProviderKind;
-  provider_name: string;
-  base_url: string | null;
-  api_key_enc: string | null;
-  provider_enabled: number;
-  model_enabled: number;
+  role: string;
 }
 
-export function listEnabledModels(): Array<{
-  ref: string;
-  modelId: string;
-  displayName: string;
-  provider: string;
-  providerKind: ProviderKind;
-  contextWindow: number;
-  isDefault: boolean;
-}> {
-  const rows = db
-    .prepare(
-      `SELECT m.id, m.model_id, m.display_name, m.context_window, m.is_default, p.name AS provider, p.kind AS provider_kind
-       FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id
-       WHERE m.enabled = 1 AND p.enabled = 1
-       ORDER BY m.is_default DESC, p.name ASC, m.display_name ASC`,
-    )
-    .all() as Array<{
-    id: string;
-    model_id: string;
-    display_name: string;
-    context_window: number;
-    is_default: number;
-    provider: string;
-    provider_kind: ProviderKind;
-  }>;
-  return rows.map((row) => ({
-    ref: row.id,
-    modelId: row.model_id,
-    displayName: row.display_name,
-    provider: row.provider,
-    providerKind: row.provider_kind,
-    contextWindow: row.context_window,
-    isDefault: row.is_default === 1,
-  }));
+/**
+ * Models the caller may actually chat with.
+ * Delegates to aiState so the selector, the admin view and the send path share
+ * exactly one activation rule.
+ */
+export function listEnabledModels(caller: Caller | null = null) {
+  return publicModels(caller).models;
 }
 
-export function resolveModel(ref?: string | null): ResolvedModel {
-  const baseQuery = `SELECT m.id, m.provider_id, m.model_id, m.display_name, m.context_window, m.max_output,
-      m.enabled AS model_enabled, p.kind AS provider_kind, p.name AS provider_name, p.base_url, p.api_key_enc,
-      p.enabled AS provider_enabled
-    FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id`;
-  let row: ModelRow | undefined;
-  if (ref) {
-    row = db.prepare(`${baseQuery} WHERE m.id = ?`).get(ref) as ModelRow | undefined;
-    if (!row) row = db.prepare(`${baseQuery} WHERE m.model_id = ? ORDER BY m.is_default DESC LIMIT 1`).get(ref) as ModelRow | undefined;
+const REASON_CODES: Record<ListReason, { status: number; code: string }> = {
+  ok: { status: 409, code: 'no_model_configured' },
+  no_providers: { status: 409, code: 'no_providers' },
+  no_enabled_providers: { status: 409, code: 'no_enabled_providers' },
+  no_models: { status: 409, code: 'no_models' },
+  no_enabled_models: { status: 409, code: 'no_enabled_models' },
+  no_usable_key: { status: 409, code: 'missing_api_key' },
+  access_denied: { status: 403, code: 'access_denied' },
+  db_error: { status: 503, code: 'db_error' },
+};
+
+const BLOCK_CODES: Record<BlockReason, { status: number; code: string; message: string }> = {
+  provider_disabled: {
+    status: 409,
+    code: 'provider_disabled',
+    message: 'The selected model belongs to a provider the administrator has disabled. Enable the provider in Administration → AI Providers.',
+  },
+  model_disabled: {
+    status: 409,
+    code: 'model_disabled',
+    message: 'The selected AI model is currently disabled by the administrator.',
+  },
+  missing_key: {
+    status: 409,
+    code: 'missing_api_key',
+    message: 'The selected provider has no usable API key. An administrator must save the key again.',
+  },
+  access_denied: {
+    status: 403,
+    code: 'access_denied',
+    message: 'Your account is not authorized to use this AI engine. Ask an administrator for access.',
+  },
+};
+
+function httpError(message: string, status: number, code: string) {
+  return Object.assign(new Error(message), { status, code });
+}
+
+/**
+ * Resolves a concrete model for a chat request using the shared catalog.
+ * A model hidden from the selector can never be used by a crafted request,
+ * because availability is re-evaluated here for this specific caller.
+ */
+export function resolveModel(ref: string | null | undefined, caller: Caller): ResolvedModel {
+  const { model, state } = resolveCatalogModel(ref ?? null, caller);
+  if (!model) {
+    const mapped = REASON_CODES[state.reason] ?? REASON_CODES.no_model_configured;
+    throw httpError(state.detail, mapped.status, mapped.code);
   }
-  if (!row) {
-    row = db.prepare(`${baseQuery} WHERE m.enabled = 1 AND p.enabled = 1 ORDER BY m.is_default DESC, m.created_at ASC LIMIT 1`).get() as
-      | ModelRow
-      | undefined;
+  if (!model.available) {
+    const blocked = BLOCK_CODES[model.blockedBy ?? 'model_disabled'];
+    throw httpError(blocked.message, blocked.status, blocked.code);
   }
-  if (!row) {
-    throw Object.assign(new Error('No AI model is available. An administrator must configure a provider and enable a model.'), {
-      status: 409,
-      code: 'no_model_configured',
-    });
-  }
-  if (!row.model_enabled || !row.provider_enabled) {
-    throw Object.assign(new Error('The selected AI model is currently disabled by the administrator.'), {
-      status: 409,
-      code: 'model_disabled',
-    });
-  }
-  const apiKey = decryptSecret(row.api_key_enc);
-  if (!apiKey) {
-    throw Object.assign(new Error('The selected provider has no usable API key. An administrator must update it.'), {
-      status: 409,
-      code: 'provider_not_configured',
-    });
-  }
+  const provider = db.prepare('SELECT base_url, api_key_enc, name FROM ai_providers WHERE id = ?').get(model.providerId) as
+    | { base_url: string | null; api_key_enc: string | null; name: string }
+    | undefined;
+  if (!provider) throw httpError('The selected provider no longer exists.', 409, 'provider_not_found');
+  const apiKey = decryptSecret(provider.api_key_enc);
+  if (!apiKey) throw httpError(BLOCK_CODES.missing_key.message, 409, 'missing_api_key');
   return {
-    modelRowId: row.id,
-    modelId: row.model_id,
-    displayName: row.display_name,
-    providerId: row.provider_id,
-    providerName: row.provider_name,
-    providerKind: row.provider_kind,
-    contextWindow: row.context_window,
-    maxOutput: row.max_output,
-    ref: row.id,
-    provider: { kind: row.provider_kind, baseUrl: row.base_url, apiKey, name: row.provider_name },
+    modelRowId: model.id,
+    modelId: model.modelId,
+    displayName: model.displayName,
+    providerId: model.providerId,
+    providerName: model.providerName,
+    providerKind: model.providerKind,
+    contextWindow: model.contextWindow,
+    maxOutput: model.maxOutput,
+    ref: model.id,
+    provider: { kind: model.providerKind, baseUrl: model.providerBaseUrl, apiKey, name: model.providerName },
   };
 }
+
+/** Availability summary for the boot payload and status endpoints. */
+export function availabilitySummary(caller: Caller | null) {
+  const state = availability(caller);
+  return { reason: state.reason, detail: state.detail, counts: state.counts };
+}
+
+export type { CatalogModel };
 
 interface StoredMessage {
   role: 'user' | 'assistant' | 'system';
