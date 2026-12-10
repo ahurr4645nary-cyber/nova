@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import { api, ApiError, formatBytes, newRequestId, sendChatMessage } from './api';
 import { useI18n } from './i18n';
-import type { ChatMessage, Conversation, ModelInfo, Project, Upload } from './types';
+import type { ChatMessage, Conversation, ModelAvailability, ModelInfo, Project, Upload } from './types';
 import { EmptyState, Icon, Markdown, Spinner, relativeTime, useToast } from './ui';
 
 interface Props {
@@ -9,6 +9,8 @@ interface Props {
   onConversationId: (id: string) => void;
   onRefreshConversations: () => void;
   models: ModelInfo[];
+  modelsState: ModelAvailability | null;
+  modelsError: string | null;
   modelRef: string | null;
   onModelRef: (ref: string) => void;
   projects: Project[];
@@ -48,6 +50,8 @@ export function ChatPanel({
   onConversationId,
   onRefreshConversations,
   models,
+  modelsState,
+  modelsError,
   modelRef,
   onModelRef,
   projects,
@@ -292,7 +296,7 @@ export function ChatPanel({
     if (sending) return;
     if (!content && attachments.length === 0) return;
     if (models.length === 0) {
-      toast.push(t('chat.noModels'), 'error');
+      toast.push(modelsError ?? modelsState?.detail ?? t('chat.noModels'), 'error');
       return;
     }
     const attachmentIds = attachments.map((item) => item.id);
@@ -364,9 +368,9 @@ export function ChatPanel({
               }
             />
             {models.length === 0 ? (
-              <div className="notice notice-warn chat-notice">
-                <strong>{t('chat.noModels')}</strong>
-                <span>{t('chat.noModelsHint')}</span>
+              <div className={`notice chat-notice ${modelsError ? 'notice-error' : 'notice-warn'}`}>
+                <strong>{modelsError ? t('chat.modelsFailed') : modelsState?.detail ?? t('chat.noModels')}</strong>
+                <span>{modelsError ? `${t('chat.modelsFailedHint')} (${modelsError})` : t('chat.noModelsHint')}</span>
               </div>
             ) : null}
           </div>
