@@ -6,6 +6,7 @@ import { db, logError, getSetting } from '../db.js';
 import { requireAuth } from '../auth.js';
 import { asyncRoute, fail, nowIso, rateLimit, estimateTokens, clamp } from '../util.js';
 import { buildPrompt, listEnabledModels, resolveModel } from '../context.js';
+import { publicModels } from '../aiState.js';
 import { streamCompletion, ProviderError } from '../ai.js';
 import { applyFileBlocks, extractFileBlocks, requireProject } from '../projectFiles.js';
 import { UPLOAD_DIR, LIMITS } from '../env.js';
@@ -156,8 +157,10 @@ chatRouter.delete(
 
 chatRouter.get(
   '/models',
-  asyncRoute(async (_req, res) => {
-    res.json({ models: listEnabledModels() });
+  asyncRoute(async (req, res) => {
+    // Returns the models this caller may use plus a machine-readable reason when
+    // the list is empty, so the client can explain WHY instead of guessing.
+    res.json(publicModels(req.user!));
   }),
 );
 
@@ -244,7 +247,7 @@ chatRouter.post(
 
     let model;
     try {
-      model = resolveModel(body.modelRef ?? conversation.model_ref);
+      model = resolveModel(body.modelRef ?? conversation.model_ref, user);
     } catch (err) {
       const status = (err as { status?: number }).status ?? 409;
       const code = (err as { code?: string }).code ?? 'model_unavailable';
