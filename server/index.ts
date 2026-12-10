@@ -106,11 +106,7 @@ app.use((err: unknown, req: express.Request, res: express.Response, _next: expre
 });
 
 const server = app.listen(PORT, '0.0.0.0', () => {
-  const enabledModels = (
-    db.prepare('SELECT COUNT(*) AS n FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id WHERE m.enabled = 1 AND p.enabled = 1').get() as {
-      n: number;
-    }
-  ).n;
+  const enabledModels = availability(null).counts.availableModels;
   console.log(
     `[nova] listening on 0.0.0.0:${PORT} (${IS_PROD ? 'production' : 'development'}) · platform="${getSetting('platform_name', 'NOVA AI STUDIO 2.0')}" · enabled models=${enabledModels}`,
   );
