@@ -3,6 +3,7 @@ import { api, ApiError } from './api';
 import { AdminPanel } from './AdminPanel';
 import { AuthScreen } from './AuthScreen';
 import { ChatPanel } from './ChatPanel';
+import type { ModelAvailability } from './types';
 import { I18nProvider, readStoredLocale, useI18n, type Locale } from './i18n';
 import { ProjectsPanel } from './ProjectsPanel';
 import { SettingsPanel } from './SettingsPanel';
@@ -141,6 +142,8 @@ function Root({ boot, locale, onLocale, onTheme, onBootReload, onUser }: RootPro
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [workspaceToken, setWorkspaceToken] = useState(0);
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const [modelsState, setModelsState] = useState<ModelAvailability | null>(null);
+  const [modelsError, setModelsError] = useState<string | null>(null);
   const [modelRef, setModelRef] = useState<string | null>(null);
   const [chatProjectId, setChatProjectId] = useState<string | null>(null);
 
@@ -173,13 +176,19 @@ function Root({ boot, locale, onLocale, onTheme, onBootReload, onUser }: RootPro
 
   const loadModels = useCallback(async () => {
     try {
-      const data = await api.get<{ models: ModelInfo[] }>('/models');
+      const data = await api.get<{ models: ModelInfo[]; state?: ModelAvailability }>('/models');
       setModels(data.models);
+      setModelsState(data.state ?? null);
+      setModelsError(null);
       setModelRef((current) => current ?? data.models.find((model) => model.isDefault)?.ref ?? data.models[0]?.ref ?? null);
-    } catch {
+    } catch (err) {
+      // A failed request is NOT an empty configuration. Keeping the two apart is
+      // what previously made a broken model list look like a disabled model.
       setModels([]);
+      setModelsState(null);
+      setModelsError(err instanceof Error ? err.message : t('chat.modelsFailed'));
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     void loadConversations();
@@ -374,6 +383,8 @@ function Root({ boot, locale, onLocale, onTheme, onBootReload, onUser }: RootPro
             onConversationId={setConversationId}
             onRefreshConversations={() => void loadConversations()}
             models={models}
+            modelsState={modelsState}
+            modelsError={modelsError}
             modelRef={modelRef}
             onModelRef={setModelRef}
             projects={projects}
