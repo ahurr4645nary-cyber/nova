@@ -195,6 +195,47 @@ const MIGRATIONS: Array<(d: Database.Database) => void> = [
       );
     `);
   },
+  /**
+   * Hybrid AI architecture: engine scoping, per-user local access grants,
+   * recorded connection-test results and credits-ready usage columns.
+   * `scope` separates the administrator's local engine from the public cloud
+   * engine; `audience` decides who may use a provider at all.
+   */
+  (d) => {
+    d.exec(`
+      ALTER TABLE ai_providers ADD COLUMN scope TEXT NOT NULL DEFAULT 'shared';
+      ALTER TABLE ai_providers ADD COLUMN audience TEXT NOT NULL DEFAULT 'all';
+      ALTER TABLE ai_providers ADD COLUMN last_test_at TEXT;
+      ALTER TABLE ai_providers ADD COLUMN last_test_ok INTEGER;
+      ALTER TABLE ai_providers ADD COLUMN last_test_error TEXT;
+
+      ALTER TABLE usage_events ADD COLUMN model_id TEXT;
+      ALTER TABLE usage_events ADD COLUMN engine TEXT;
+      ALTER TABLE usage_events ADD COLUMN credits_micros INTEGER NOT NULL DEFAULT 0;
+
+      CREATE TABLE IF NOT EXISTS local_ai_access (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        status TEXT NOT NULL DEFAULT 'granted',
+        granted_by TEXT,
+        note TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS local_ai_access_status_idx ON local_ai_access(status);
+
+      CREATE TABLE IF NOT EXISTS credit_accounts (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        plan TEXT NOT NULL DEFAULT 'free',
+        balance_micros INTEGER NOT NULL DEFAULT 0,
+        lifetime_micros INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS usage_events_user_idx ON usage_events(user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS usage_events_provider_idx ON usage_events(provider_id, created_at DESC);
+    `);
+  },
 ];
 
 export function migrate(): void {
