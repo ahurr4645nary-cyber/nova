@@ -64,8 +64,32 @@ export interface ModelInfo {
   displayName: string;
   provider: string;
   providerKind?: string;
+  scope?: string;
   contextWindow: number;
   isDefault: boolean;
+}
+
+/** Machine-readable explanation returned with an empty model list. */
+export interface ModelAvailability {
+  reason:
+    | 'ok'
+    | 'no_providers'
+    | 'no_enabled_providers'
+    | 'no_models'
+    | 'no_enabled_models'
+    | 'no_usable_key'
+    | 'access_denied'
+    | 'db_error';
+  detail: string;
+  counts: {
+    providers: number;
+    enabledProviders: number;
+    models: number;
+    enabledModels: number;
+    usableKeys: number;
+    availableModels: number;
+    accessDenied: number;
+  };
 }
 
 export interface ProjectTemplate {
