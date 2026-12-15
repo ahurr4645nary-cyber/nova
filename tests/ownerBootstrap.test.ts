@@ -161,7 +161,7 @@ test('only the allow-listed OWNER_EMAIL receives the owner role', async () => {
 
   const overview = await api('/api/admin/overview', { cookie: ownerCookie });
   assert.equal(overview.status, 200, overview.text);
-  assert.equal(overview.json.users >= 4, true);
+  assert.equal(overview.json.stats.users >= 4, true);
 });
 
 test('owner role persists across logout, login and server restart', async () => {
