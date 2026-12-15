@@ -319,6 +319,47 @@ var init_db = __esm({
         updated_at TEXT NOT NULL
       );
     `);
+      },
+      /**
+       * Hybrid AI architecture: engine scoping, per-user local access grants,
+       * recorded connection-test results and credits-ready usage columns.
+       * `scope` separates the administrator's local engine from the public cloud
+       * engine; `audience` decides who may use a provider at all.
+       */
+      (d) => {
+        d.exec(`
+      ALTER TABLE ai_providers ADD COLUMN scope TEXT NOT NULL DEFAULT 'shared';
+      ALTER TABLE ai_providers ADD COLUMN audience TEXT NOT NULL DEFAULT 'all';
+      ALTER TABLE ai_providers ADD COLUMN last_test_at TEXT;
+      ALTER TABLE ai_providers ADD COLUMN last_test_ok INTEGER;
+      ALTER TABLE ai_providers ADD COLUMN last_test_error TEXT;
+
+      ALTER TABLE usage_events ADD COLUMN model_id TEXT;
+      ALTER TABLE usage_events ADD COLUMN engine TEXT;
+      ALTER TABLE usage_events ADD COLUMN credits_micros INTEGER NOT NULL DEFAULT 0;
+
+      CREATE TABLE IF NOT EXISTS local_ai_access (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        status TEXT NOT NULL DEFAULT 'granted',
+        granted_by TEXT,
+        note TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS local_ai_access_status_idx ON local_ai_access(status);
+
+      CREATE TABLE IF NOT EXISTS credit_accounts (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        plan TEXT NOT NULL DEFAULT 'free',
+        balance_micros INTEGER NOT NULL DEFAULT 0,
+        lifetime_micros INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS usage_events_user_idx ON usage_events(user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS usage_events_provider_idx ON usage_events(provider_id, created_at DESC);
+    `);
       }
     ];
     DEFAULT_SETTINGS = {
@@ -1131,66 +1172,222 @@ import path2 from "node:path";
 // server/context.ts
 init_db();
 init_crypto();
-function listEnabledModels() {
-  const rows = db.prepare(
-    `SELECT m.id, m.model_id, m.display_name, m.context_window, m.is_default, p.name AS provider, p.kind AS provider_kind
+
+// server/aiState.ts
+init_db();
+init_crypto();
+function isAdminRole(role) {
+  return role === "owner" || role === "admin";
+}
+function hasLocalGrant(userId) {
+  const row = db.prepare("SELECT 1 AS ok FROM local_ai_access WHERE user_id = ? AND status = 'granted'").get(userId);
+  return Boolean(row);
+}
+function readCatalog() {
+  return db.prepare(
+    `SELECT m.id, m.provider_id, m.model_id, m.display_name, m.enabled AS model_enabled,
+              m.context_window, m.max_output, m.is_default,
+              p.name AS provider_name, p.kind AS provider_kind, p.enabled AS provider_enabled,
+              p.scope AS provider_scope, p.audience AS provider_audience,
+              p.base_url, p.api_key_enc
        FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id
-       WHERE m.enabled = 1 AND p.enabled = 1
        ORDER BY m.is_default DESC, p.name ASC, m.display_name ASC`
   ).all();
-  return rows.map((row) => ({
-    ref: row.id,
-    modelId: row.model_id,
-    displayName: row.display_name,
-    provider: row.provider,
-    providerKind: row.provider_kind,
-    contextWindow: row.context_window,
-    isDefault: row.is_default === 1
-  }));
 }
-function resolveModel(ref) {
-  const baseQuery = `SELECT m.id, m.provider_id, m.model_id, m.display_name, m.context_window, m.max_output,
-      m.enabled AS model_enabled, p.kind AS provider_kind, p.name AS provider_name, p.base_url, p.api_key_enc,
-      p.enabled AS provider_enabled
-    FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id`;
-  let row;
-  if (ref) {
-    row = db.prepare(`${baseQuery} WHERE m.id = ?`).get(ref);
-    if (!row) row = db.prepare(`${baseQuery} WHERE m.model_id = ? ORDER BY m.is_default DESC LIMIT 1`).get(ref);
-  }
-  if (!row) {
-    row = db.prepare(`${baseQuery} WHERE m.enabled = 1 AND p.enabled = 1 ORDER BY m.is_default DESC, m.created_at ASC LIMIT 1`).get();
-  }
-  if (!row) {
-    throw Object.assign(new Error("No AI model is available. An administrator must configure a provider and enable a model."), {
-      status: 409,
-      code: "no_model_configured"
-    });
-  }
-  if (!row.model_enabled || !row.provider_enabled) {
-    throw Object.assign(new Error("The selected AI model is currently disabled by the administrator."), {
-      status: 409,
-      code: "model_disabled"
-    });
-  }
-  const apiKey = decryptSecret(row.api_key_enc);
-  if (!apiKey) {
-    throw Object.assign(new Error("The selected provider has no usable API key. An administrator must update it."), {
-      status: 409,
-      code: "provider_not_configured"
-    });
-  }
+function evaluateRow(row, caller, granted = false) {
+  const providerEnabled = row.provider_enabled === 1;
+  const modelEnabled = row.model_enabled === 1;
+  const hasKey = Boolean(row.api_key_enc);
+  const keyUsable = hasKey ? decryptSecret(row.api_key_enc) !== null : false;
+  let accessGranted = true;
+  if (row.provider_audience === "admins") accessGranted = Boolean(caller && isAdminRole(caller.role));
+  else if (row.provider_audience === "invited") accessGranted = Boolean(caller && (isAdminRole(caller.role) || granted));
+  let blockedBy = null;
+  if (!providerEnabled) blockedBy = "provider_disabled";
+  else if (!modelEnabled) blockedBy = "model_disabled";
+  else if (!keyUsable) blockedBy = "missing_key";
+  else if (!accessGranted) blockedBy = "access_denied";
   return {
-    modelRowId: row.id,
-    modelId: row.model_id,
-    displayName: row.display_name,
+    id: row.id,
     providerId: row.provider_id,
     providerName: row.provider_name,
     providerKind: row.provider_kind,
+    providerScope: row.provider_scope ?? "shared",
+    providerAudience: row.provider_audience ?? "all",
+    providerBaseUrl: row.base_url,
+    providerEnabled,
+    providerHasKey: hasKey,
+    modelId: row.model_id,
+    displayName: row.display_name,
+    modelEnabled,
     contextWindow: row.context_window,
     maxOutput: row.max_output,
-    ref: row.id,
-    provider: { kind: row.provider_kind, baseUrl: row.base_url, apiKey, name: row.provider_name }
+    isDefault: row.is_default === 1,
+    available: blockedBy === null,
+    blockedBy,
+    accessGranted
+  };
+}
+function catalogFor(caller) {
+  const granted = caller ? hasLocalGrant(caller.id) : false;
+  return readCatalog().map((row) => evaluateRow(row, caller, granted));
+}
+function countsFor(catalog, providers) {
+  const providerIds = new Set(catalog.map((model) => model.providerId));
+  const enabledProviderIds = new Set(catalog.filter((model) => model.providerEnabled).map((model) => model.providerId));
+  return {
+    providers: Math.max(providers.length, providerIds.size),
+    enabledProviders: providers.length > 0 ? providers.filter((p) => p.enabled === 1).length : enabledProviderIds.size,
+    models: catalog.length,
+    enabledModels: catalog.filter((model) => model.modelEnabled).length,
+    usableKeys: new Set(catalog.filter((model) => model.providerHasKey).map((model) => model.providerId)).size,
+    availableModels: catalog.filter((model) => model.available).length,
+    accessDenied: catalog.filter((model) => model.blockedBy === "access_denied").length
+  };
+}
+function reasonFor(counts, catalog) {
+  if (counts.providers === 0) return "no_providers";
+  if (counts.enabledProviders === 0) return "no_enabled_providers";
+  if (counts.models === 0) return "no_models";
+  if (counts.enabledModels === 0) return "no_enabled_models";
+  if (counts.availableModels > 0) return "ok";
+  const blocked = catalog.filter((model) => model.blockedBy !== null);
+  if (blocked.length > 0 && blocked.every((model) => model.blockedBy === "access_denied")) return "access_denied";
+  return "no_usable_key";
+}
+function detailFor(reason, counts, catalog) {
+  switch (reason) {
+    case "ok":
+      return `${counts.availableModels} model(s) available.`;
+    case "no_providers":
+      return "No AI provider is configured yet. Add one in Administration \u2192 AI Providers.";
+    case "no_enabled_providers":
+      return `All ${counts.providers} configured provider(s) are disabled. Enable a provider in Administration \u2192 AI Providers.`;
+    case "no_models":
+      return `${counts.providers} provider(s) configured but no models were added. Add a model to a provider.`;
+    case "no_enabled_models":
+      return `All ${counts.models} model(s) are switched off. Enable at least one model in Administration \u2192 Models.`;
+    case "access_denied":
+      return "The only enabled models are restricted engines your account has no access to. Ask an administrator for local AI access.";
+    case "no_usable_key":
+    default: {
+      const withoutKey = new Set(
+        catalog.filter((model) => model.blockedBy === "missing_key").map((model) => model.providerName)
+      );
+      if (withoutKey.size > 0) {
+        return `These providers have no usable API key: ${[...withoutKey].join(", ")}. Save the key in Administration \u2192 AI Providers.`;
+      }
+      return "No enabled model is usable. Check provider and model activation in Administration.";
+    }
+  }
+}
+function availability(caller) {
+  const providers = db.prepare("SELECT enabled FROM ai_providers").all();
+  const catalog = catalogFor(caller);
+  const counts = countsFor(catalog, providers);
+  const reason = reasonFor(counts, catalog);
+  return {
+    reason,
+    detail: detailFor(reason, counts, catalog),
+    counts,
+    models: catalog.filter((model) => model.available)
+  };
+}
+function publicModels(caller) {
+  const state = availability(caller);
+  return {
+    models: state.models.map((model) => ({
+      ref: model.id,
+      modelId: model.modelId,
+      displayName: model.displayName,
+      provider: model.providerName,
+      providerKind: model.providerKind,
+      scope: model.providerScope,
+      contextWindow: model.contextWindow,
+      isDefault: model.isDefault
+    })),
+    state: { reason: state.reason, detail: state.detail, counts: state.counts }
+  };
+}
+function resolveCatalogModel(ref, caller) {
+  const granted = hasLocalGrant(caller.id);
+  const rows = readCatalog();
+  let raw;
+  if (ref) {
+    raw = rows.find((row) => row.id === ref) ?? rows.find((row) => row.model_id === ref);
+  }
+  if (!raw) {
+    const state = availability(caller);
+    const preferred = state.models.find((model) => model.isDefault) ?? state.models[0];
+    if (preferred) {
+      raw = rows.find((row) => row.id === preferred.id);
+    }
+  }
+  if (!raw) return { model: null, state: availability(caller) };
+  return { model: evaluateRow(raw, caller, granted), state: availability(caller) };
+}
+
+// server/context.ts
+var REASON_CODES = {
+  ok: { status: 409, code: "no_model_configured" },
+  no_providers: { status: 409, code: "no_providers" },
+  no_enabled_providers: { status: 409, code: "no_enabled_providers" },
+  no_models: { status: 409, code: "no_models" },
+  no_enabled_models: { status: 409, code: "no_enabled_models" },
+  no_usable_key: { status: 409, code: "missing_api_key" },
+  access_denied: { status: 403, code: "access_denied" },
+  db_error: { status: 503, code: "db_error" }
+};
+var BLOCK_CODES = {
+  provider_disabled: {
+    status: 409,
+    code: "provider_disabled",
+    message: "The selected model belongs to a provider the administrator has disabled. Enable the provider in Administration \u2192 AI Providers."
+  },
+  model_disabled: {
+    status: 409,
+    code: "model_disabled",
+    message: "The selected AI model is currently disabled by the administrator."
+  },
+  missing_key: {
+    status: 409,
+    code: "missing_api_key",
+    message: "The selected provider has no usable API key. An administrator must save the key again."
+  },
+  access_denied: {
+    status: 403,
+    code: "access_denied",
+    message: "Your account is not authorized to use this AI engine. Ask an administrator for access."
+  }
+};
+function httpError(message, status, code) {
+  return Object.assign(new Error(message), { status, code });
+}
+function resolveModel(ref, caller) {
+  const { model, state } = resolveCatalogModel(ref ?? null, caller);
+  if (!model) {
+    const mapped = REASON_CODES[state.reason] ?? REASON_CODES.no_providers;
+    throw httpError(state.detail, mapped.status, mapped.code);
+  }
+  if (!model.available) {
+    const blocked = BLOCK_CODES[model.blockedBy ?? "model_disabled"];
+    throw httpError(blocked.message, blocked.status, blocked.code);
+  }
+  const provider = db.prepare("SELECT base_url, api_key_enc, name FROM ai_providers WHERE id = ?").get(model.providerId);
+  if (!provider) throw httpError("The selected provider no longer exists.", 409, "provider_not_found");
+  const apiKey = decryptSecret(provider.api_key_enc);
+  if (!apiKey) throw httpError(BLOCK_CODES.missing_key.message, 409, "missing_api_key");
+  return {
+    modelRowId: model.id,
+    modelId: model.modelId,
+    displayName: model.displayName,
+    providerId: model.providerId,
+    providerName: model.providerName,
+    providerKind: model.providerKind,
+    contextWindow: model.contextWindow,
+    maxOutput: model.maxOutput,
+    ref: model.id,
+    provider: { kind: model.providerKind, baseUrl: model.providerBaseUrl, apiKey, name: model.providerName }
   };
 }
 var MAX_PROJECT_CONTEXT_CHARS = 24e3;
@@ -1884,8 +2081,8 @@ chatRouter.delete(
 );
 chatRouter.get(
   "/models",
-  asyncRoute(async (_req, res) => {
-    res.json({ models: listEnabledModels() });
+  asyncRoute(async (req, res) => {
+    res.json(publicModels(req.user));
   })
 );
 var attachmentSchema = z2.object({ uploadId: z2.string().min(3).max(64) });
@@ -1948,7 +2145,7 @@ chatRouter.post(
     }
     let model;
     try {
-      model = resolveModel(body.modelRef ?? conversation.model_ref);
+      model = resolveModel(body.modelRef ?? conversation.model_ref, user);
     } catch (err) {
       const status = err.status ?? 409;
       const code = err.code ?? "model_unavailable";
@@ -2413,20 +2610,59 @@ function safeProvider(row) {
     name: row.name,
     baseUrl: row.base_url,
     enabled: row.enabled === 1,
+    scope: row.scope ?? "shared",
+    audience: row.audience ?? "all",
     hasKey: Boolean(row.api_key_enc),
     maskedKey: maskSecret(decryptSecret(row.api_key_enc)),
+    lastTestAt: row.last_test_at,
+    lastTestOk: row.last_test_ok === null ? null : row.last_test_ok === 1,
+    lastTestError: row.last_test_error,
     createdAt: row.created_at
+  };
+}
+function providerActivation(row) {
+  const models = db.prepare("SELECT COUNT(*) AS n, SUM(enabled) AS enabled_count FROM ai_models WHERE provider_id = ?").get(row.id);
+  const modelCount = models.n ?? 0;
+  const enabledModels = models.enabled_count ?? 0;
+  const keyUsable = decryptSecret(row.api_key_enc) !== null;
+  const reasons = [];
+  if (row.enabled !== 1) reasons.push("provider_disabled");
+  if (!row.api_key_enc) reasons.push("missing_key");
+  else if (!keyUsable) reasons.push("key_undecryptable");
+  if (modelCount === 0) reasons.push("no_models");
+  else if (enabledModels === 0) reasons.push("no_enabled_models");
+  return {
+    providerEnabled: row.enabled === 1,
+    modelCount,
+    enabledModels,
+    keyUsable,
+    availableForChat: reasons.length === 0,
+    reasons
   };
 }
 adminRouter.get(
   "/overview",
-  asyncRoute(async (_req, res) => {
+  asyncRoute(async (req, res) => {
     const count = (sql, ...params) => db.prepare(sql).get(...params).n;
     const providers = db.prepare("SELECT * FROM ai_providers ORDER BY created_at ASC").all();
-    const models = db.prepare(
-      `SELECT m.*, p.name AS provider_name FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id
-         ORDER BY m.is_default DESC, p.name ASC, m.display_name ASC`
-    ).all();
+    const models = catalogFor(req.user).map((model) => ({
+      id: model.id,
+      provider_id: model.providerId,
+      provider_name: model.providerName,
+      model_id: model.modelId,
+      display_name: model.displayName,
+      enabled: model.modelEnabled,
+      context_window: model.contextWindow,
+      max_output: model.maxOutput,
+      is_default: model.isDefault,
+      provider_enabled: model.providerEnabled,
+      provider_scope: model.providerScope,
+      provider_audience: model.providerAudience,
+      has_key: model.providerHasKey,
+      available: model.available,
+      blocked_by: model.blockedBy
+    }));
+    const state = availability(req.user);
     res.json({
       stats: {
         users: count("SELECT COUNT(*) AS n FROM users"),
@@ -2434,10 +2670,17 @@ adminRouter.get(
         conversations: count("SELECT COUNT(*) AS n FROM conversations"),
         messages: count("SELECT COUNT(*) AS n FROM messages"),
         uploads: count("SELECT COUNT(*) AS n FROM uploads"),
-        enabledModels: count("SELECT COUNT(*) AS n FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id WHERE m.enabled = 1 AND p.enabled = 1")
+        enabledModels: state.counts.availableModels
       },
-      providers: providers.map(safeProvider),
+      availability: { reason: state.reason, detail: state.detail, counts: state.counts },
+      providers: providers.map((row) => ({ ...safeProvider(row), activation: providerActivation(row) })),
       models,
+      diagnostics: {
+        providersWithoutModels: providers.filter((row) => db.prepare("SELECT COUNT(*) AS n FROM ai_models WHERE provider_id = ?").get(row.id).n === 0).map((row) => row.name),
+        modelsBlockedByProvider: models.filter((model) => model.blocked_by === "provider_disabled").length,
+        modelsBlockedByKey: models.filter((model) => model.blocked_by === "missing_key").length,
+        localAccessGrants: count("SELECT COUNT(*) AS n FROM local_ai_access WHERE status = 'granted'")
+      },
       settings: {
         platformName: getSetting("platform_name", "NOVA AI STUDIO 2.0"),
         logoUrl: getSetting("platform_logo_url", ""),
@@ -2466,7 +2709,9 @@ var providerSchema = z4.object({
   name: z4.string().min(1).max(80),
   baseUrl: z4.string().max(500).optional().nullable(),
   apiKey: z4.string().max(500).optional().nullable(),
-  enabled: z4.boolean().optional()
+  enabled: z4.boolean().optional(),
+  scope: z4.enum(["shared", "local", "cloud"]).optional(),
+  audience: z4.enum(["all", "admins", "invited"]).optional()
 });
 adminRouter.post(
   "/providers",
@@ -2477,8 +2722,8 @@ adminRouter.post(
     const id = newId("prv");
     const now = nowIso();
     db.prepare(
-      `INSERT INTO ai_providers (id, kind, name, base_url, api_key_enc, enabled, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO ai_providers (id, kind, name, base_url, api_key_enc, enabled, scope, audience, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       parsed.data.kind,
@@ -2486,6 +2731,8 @@ adminRouter.post(
       parsed.data.baseUrl?.trim() || null,
       parsed.data.apiKey ? encryptSecret(parsed.data.apiKey.trim()) : null,
       parsed.data.enabled === false ? 0 : 1,
+      parsed.data.scope ?? "shared",
+      parsed.data.audience ?? "all",
       now,
       now
     );
@@ -2499,16 +2746,25 @@ adminRouter.patch(
     const parsed = providerSchema.partial().safeParse(req.body ?? {});
     if (!parsed.success) fail(400, "Invalid provider update", "invalid_input");
     const nextKey = parsed.data.apiKey === void 0 ? existing.api_key_enc : parsed.data.apiKey ? encryptSecret(parsed.data.apiKey.trim()) : null;
-    db.prepare("UPDATE ai_providers SET name = ?, base_url = ?, api_key_enc = ?, enabled = ?, kind = ?, updated_at = ? WHERE id = ?").run(
+    db.prepare(
+      "UPDATE ai_providers SET name = ?, base_url = ?, api_key_enc = ?, enabled = ?, kind = ?, scope = ?, audience = ?, updated_at = ? WHERE id = ?"
+    ).run(
       parsed.data.name?.trim() || existing.name,
       parsed.data.baseUrl === void 0 ? existing.base_url : parsed.data.baseUrl?.trim() || null,
       nextKey,
       parsed.data.enabled === void 0 ? existing.enabled : parsed.data.enabled ? 1 : 0,
       parsed.data.kind ?? existing.kind,
+      parsed.data.scope ?? existing.scope ?? "shared",
+      parsed.data.audience ?? existing.audience ?? "all",
       nowIso(),
       existing.id
     );
-    res.json({ provider: safeProvider(providerRow(existing.id)) });
+    const saved = providerRow(existing.id);
+    const state = availability(req.user);
+    res.json({
+      provider: { ...safeProvider(saved), activation: providerActivation(saved) },
+      availability: { reason: state.reason, detail: state.detail, counts: state.counts }
+    });
   })
 );
 adminRouter.delete(
@@ -2527,12 +2783,28 @@ adminRouter.post(
     if (!apiKey) fail(400, "This provider has no API key yet", "missing_key");
     try {
       const models = await listProviderModels({ kind: existing.kind, baseUrl: existing.base_url, apiKey, name: existing.name });
-      db.prepare("UPDATE ai_providers SET updated_at = ? WHERE id = ?").run(nowIso(), existing.id);
-      res.json({ ok: true, modelCount: models.length, models: models.slice(0, 200) });
+      const at = nowIso();
+      db.prepare("UPDATE ai_providers SET last_test_at = ?, last_test_ok = 1, last_test_error = NULL WHERE id = ?").run(at, existing.id);
+      const saved = providerRow(existing.id);
+      res.json({
+        ok: true,
+        // Kept for existing clients/tests that read these top-level fields.
+        modelCount: models.length,
+        models: models.slice(0, 200),
+        connection: { reachable: true, modelCount: models.length, models: models.slice(0, 200), testedAt: at },
+        activation: providerActivation(saved),
+        message: saved.enabled === 1 ? "Connection successful. The provider is enabled; its enabled models are available for chat." : "Connection successful, but this provider is still DISABLED. Its models stay unavailable for chat until you enable the provider."
+      });
     } catch (err) {
       const message = err instanceof ProviderError ? err.message : err instanceof Error ? err.message : "Provider test failed";
+      db.prepare("UPDATE ai_providers SET last_test_at = ?, last_test_ok = 0, last_test_error = ? WHERE id = ?").run(nowIso(), message.slice(0, 500), existing.id);
       logError("admin.provider_test", message, { provider: existing.name }, req.user.id);
-      fail(502, message, "provider_test_failed");
+      res.status(502).json({
+        ok: false,
+        error: message,
+        connection: { reachable: false },
+        activation: providerActivation(providerRow(existing.id))
+      });
     }
   })
 );
@@ -2695,12 +2967,13 @@ adminRouter.get(
     } catch {
       dbOk = false;
     }
-    const enabledModels = db.prepare("SELECT COUNT(*) AS n FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id WHERE m.enabled = 1 AND p.enabled = 1").get().n;
+    const state = availability(req.user);
     res.json({
       db: dbOk ? "ok" : "error",
       uptimeSeconds: Math.round(process.uptime()),
       memoryMb: Math.round(process.memoryUsage().rss / 1024 / 1024),
-      enabledModels,
+      enabledModels: state.counts.availableModels,
+      availability: { reason: state.reason, detail: state.detail, counts: state.counts },
       admin: isAdmin(req.user),
       node: process.version
     });
@@ -3295,7 +3568,7 @@ app.use((err, req, res, _next) => {
   res.status(status >= 400 && status < 600 ? status : 500).json({ error: status >= 500 ? "Unexpected server error" : message, code: "server_error" });
 });
 var server = app.listen(PORT, "0.0.0.0", () => {
-  const enabledModels = db.prepare("SELECT COUNT(*) AS n FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id WHERE m.enabled = 1 AND p.enabled = 1").get().n;
+  const enabledModels = availability(null).counts.availableModels;
   console.log(
     `[nova] listening on 0.0.0.0:${PORT} (${IS_PROD ? "production" : "development"}) \xB7 platform="${getSetting("platform_name", "NOVA AI STUDIO 2.0")}" \xB7 enabled models=${enabledModels}`
   );
