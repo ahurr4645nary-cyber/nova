@@ -41,6 +41,13 @@ export const SECRET_KEY = crypto.scryptSync(APP_SECRET, 'nova-ai-studio-secret-v
 export const SESSION_COOKIE = 'nova_session';
 export const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30;
 
+/**
+ * Optional first-owner allow-list. When set, only this email address can receive
+ * the initial owner role; every other registrant stays a regular user. When unset,
+ * the original first-registration bootstrap remains in effect.
+ */
+export const OWNER_EMAIL = (process.env.OWNER_EMAIL || '').trim().toLowerCase();
+
 /** Optional OAuth credentials. When absent the UI reports the provider as not configured. */
 export const OAUTH_ENV = {
   google: {

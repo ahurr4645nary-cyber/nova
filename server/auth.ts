@@ -1,7 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import { db, logError } from './db.js';
 import { hashPassword, newId, randomToken, sha256, verifyPassword } from './crypto.js';
-import { SESSION_COOKIE, SESSION_TTL_MS } from './env.js';
+import { OWNER_EMAIL, SESSION_COOKIE, SESSION_TTL_MS } from './env.js';
 
 export type Role = 'owner' | 'admin' | 'user';
 
@@ -82,8 +82,9 @@ export function registerUser(input: RegisterInput): RegisterResult {
       const existingUsername = db.prepare('SELECT id FROM users WHERE username = ? COLLATE NOCASE').get(username);
       if (existingUsername) return { ok: false, code: 'username_taken', message: 'This username is already taken' };
 
-      const userCount = (db.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c;
-      const role: Role = userCount === 0 ? 'owner' : 'user';
+      const ownerExists = db.prepare("SELECT 1 AS x FROM users WHERE role = 'owner' LIMIT 1").get();
+      const allowedOwnerEmail = !OWNER_EMAIL || email === OWNER_EMAIL;
+      const role: Role = !ownerExists && allowedOwnerEmail ? 'owner' : 'user';
       const id = newId('usr');
       db.prepare(
         'INSERT INTO users (id, email, username, password_hash, role, locale, theme, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
