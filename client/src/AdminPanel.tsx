@@ -447,7 +447,7 @@ export function AdminPanel({ me, onSettingsSaved }: { me: User; onSettingsSaved?
                   ) : null}
                   {provider.last_test_at ? (
                     <span className="muted">
-                      {provider.last_test_ok ? t('admin.testOk') : t('admin.testFailed')} · {relativeTime(provider.last_test_at)}
+                      {provider.last_test_ok ? t('admin.testOk') : t('admin.testFailed')} · {relativeTime(provider.last_test_at, locale)}
                     </span>
                   ) : null}
                 </div>
