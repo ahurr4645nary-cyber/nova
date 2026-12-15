@@ -60,12 +60,12 @@ function safeProvider(row: ProviderRow) {
  * enabled just because a connection test succeeded.
  */
 function providerActivation(row: ProviderRow) {
-  const models = db.prepare('SELECT COUNT(*) AS n, SUM(enabled) AS on FROM ai_models WHERE provider_id = ?').get(row.id) as {
+  const models = db.prepare('SELECT COUNT(*) AS n, SUM(enabled) AS enabled_count FROM ai_models WHERE provider_id = ?').get(row.id) as {
     n: number;
-    on: number | null;
+    enabled_count: number | null;
   };
   const modelCount = models.n ?? 0;
-  const enabledModels = models.on ?? 0;
+  const enabledModels = models.enabled_count ?? 0;
   const keyUsable = decryptSecret(row.api_key_enc) !== null;
   const reasons: string[] = [];
   if (row.enabled !== 1) reasons.push('provider_disabled');

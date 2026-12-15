@@ -35,6 +35,7 @@ const PORT = 20000 + Math.floor(Math.random() * 2000);
 const BASE = `http://127.0.0.1:${PORT}`;
 
 let server: ChildProcess | null = null;
+let mockServer: http.Server | null = null;
 let mockUrl = '';
 let cookie = '';
 
@@ -85,6 +86,7 @@ function startMockProvider(): Promise<string> {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'not found' }));
     });
+    mockServer = mock;
     mock.on('error', reject);
     mock.listen(0, '127.0.0.1', () => {
       const address = mock.address();
@@ -195,6 +197,7 @@ before(async () => {
 
 after(async () => {
   server?.kill();
+  mockServer?.close();
   await new Promise((resolve) => setTimeout(resolve, 100));
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
