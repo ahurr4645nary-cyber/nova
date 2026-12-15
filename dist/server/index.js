@@ -26,7 +26,7 @@ function loadAppSecret() {
   fs.writeFileSync(secretFile, generated, { mode: 384 });
   return generated;
 }
-var DATA_DIR, UPLOAD_DIR, DB_FILE, CLIENT_DIR, PORT, NODE_ENV, IS_PROD, APP_SECRET, SECRET_KEY, SESSION_COOKIE, SESSION_TTL_MS, OAUTH_ENV, LIMITS;
+var DATA_DIR, UPLOAD_DIR, DB_FILE, CLIENT_DIR, PORT, NODE_ENV, IS_PROD, APP_SECRET, SECRET_KEY, SESSION_COOKIE, SESSION_TTL_MS, OWNER_EMAIL, OAUTH_ENV, LIMITS;
 var init_env = __esm({
   "server/env.ts"() {
     "use strict";
@@ -43,6 +43,7 @@ var init_env = __esm({
     SECRET_KEY = crypto.scryptSync(APP_SECRET, "nova-ai-studio-secret-v1", 32);
     SESSION_COOKIE = "nova_session";
     SESSION_TTL_MS = 1e3 * 60 * 60 * 24 * 30;
+    OWNER_EMAIL = (process.env.OWNER_EMAIL || "").trim().toLowerCase();
     OAUTH_ENV = {
       google: {
         clientId: process.env.GOOGLE_CLIENT_ID || "",
@@ -493,8 +494,9 @@ function registerUser(input) {
       if (existingEmail) return { ok: false, code: "email_taken", message: "An account with this email already exists" };
       const existingUsername = db.prepare("SELECT id FROM users WHERE username = ? COLLATE NOCASE").get(username);
       if (existingUsername) return { ok: false, code: "username_taken", message: "This username is already taken" };
-      const userCount = db.prepare("SELECT COUNT(*) AS c FROM users").get().c;
-      const role = userCount === 0 ? "owner" : "user";
+      const ownerExists = db.prepare("SELECT 1 AS x FROM users WHERE role = 'owner' LIMIT 1").get();
+      const allowedOwnerEmail = !OWNER_EMAIL || email === OWNER_EMAIL;
+      const role = !ownerExists && allowedOwnerEmail ? "owner" : "user";
       const id = newId("usr");
       db.prepare(
         "INSERT INTO users (id, email, username, password_hash, role, locale, theme, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
