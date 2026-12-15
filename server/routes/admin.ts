@@ -245,6 +245,9 @@ adminRouter.post(
       const saved = providerRow(existing.id);
       res.json({
         ok: true,
+        // Kept for existing clients/tests that read these top-level fields.
+        modelCount: models.length,
+        models: models.slice(0, 200),
         connection: { reachable: true, modelCount: models.length, models: models.slice(0, 200), testedAt: at },
         activation: providerActivation(saved),
         message:
