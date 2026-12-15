@@ -88,7 +88,7 @@ function startMockProvider(): Promise<string> {
     });
     mockServer = mock;
     mock.on('error', reject);
-    mock.listen(0, '127.0.0.1', () => {
+    mock.listen(0, '0.0.0.0', () => {
       const address = mock.address();
       if (!address || typeof address === 'string') return reject(new Error('mock provider failed to bind'));
       resolve(`http://127.0.0.1:${address.port}/v1`);
