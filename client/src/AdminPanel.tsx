@@ -13,6 +13,17 @@ interface Provider {
   hasKey: boolean;
   maskedKey: string | null;
   createdAt: string;
+  last_test_ok?: number | boolean | null;
+  last_test_at?: string | null;
+  last_test_error?: string | null;
+  activation?: {
+    providerEnabled: boolean;
+    modelCount: number;
+    enabledModels: number;
+    keyUsable: boolean;
+    availableForChat: boolean;
+    reasons: string[];
+  };
 }
 
 interface ModelRow {
@@ -25,6 +36,10 @@ interface ModelRow {
   max_output: number;
   is_default: number | boolean;
   provider_name: string;
+  provider_enabled?: number | boolean;
+  has_key?: boolean;
+  available?: boolean;
+  blocked_by?: string | null;
 }
 
 interface AdminSettings {
@@ -188,8 +203,17 @@ export function AdminPanel({ me, onSettingsSaved }: { me: User; onSettingsSaved?
   const testProvider = async (provider: Provider) => {
     setTesting(provider.id);
     try {
-      const data = await api.post<{ ok: boolean; modelCount: number }>(`/admin/providers/${provider.id}/test`);
-      toast.push(`${t('admin.testOk')} (${data.modelCount})`, 'success');
+      const data = await api.post<{
+        ok: boolean;
+        connection?: { reachable: boolean; modelCount?: number };
+        activation?: Provider['activation'];
+        message?: string;
+      }>(`/admin/providers/${provider.id}/test`);
+      // Connection success is reported separately from activation: a test never
+      // turns a disabled provider back on, so the message says so explicitly.
+      const enabled = data.activation?.providerEnabled ?? provider.enabled;
+      toast.push(data.message ?? `${t('admin.testOk')} (${data.connection?.modelCount ?? 0})`, enabled ? 'success' : 'info');
+      await load();
     } catch (err) {
       toast.push(err instanceof ApiError ? err.message : t('common.error'), 'error');
     } finally {
@@ -407,6 +431,27 @@ export function AdminPanel({ me, onSettingsSaved }: { me: User; onSettingsSaved?
                   <Switch checked={provider.enabled} onChange={() => void toggleProvider(provider)} label={t('admin.enabled')} />
                 </header>
                 {provider.baseUrl ? <p className="muted small">{provider.baseUrl}</p> : null}
+                <div className="provider-status small">
+                  <span className={`badge ${provider.enabled ? 'badge-ok' : 'badge-warn'}`}>
+                    {provider.enabled ? t('admin.providerOn') : t('admin.providerOff')}
+                  </span>
+                  {provider.activation ? (
+                    <span className={`badge ${provider.activation.availableForChat ? 'badge-ok' : 'badge-warn'}`}>
+                      {provider.activation.availableForChat ? t('admin.chatReady') : t('admin.notChatReady')}
+                    </span>
+                  ) : null}
+                  {provider.activation ? (
+                    <span className="muted">
+                      {t('admin.modelsOn', { on: provider.activation.enabledModels, total: provider.activation.modelCount })}
+                    </span>
+                  ) : null}
+                  {provider.last_test_at ? (
+                    <span className="muted">
+                      {provider.last_test_ok ? t('admin.testOk') : t('admin.testFailed')} · {relativeTime(provider.last_test_at)}
+                    </span>
+                  ) : null}
+                </div>
+                {provider.last_test_error ? <p className="muted small">{provider.last_test_error}</p> : null}
                 <footer className="card-actions">
                   <button type="button" className="btn btn-ghost btn-sm" onClick={() => void testProvider(provider)} disabled={testing === provider.id}>
                     {testing === provider.id ? <Spinner size={13} /> : <Icon name="zap" size={13} />}
@@ -447,6 +492,10 @@ export function AdminPanel({ me, onSettingsSaved }: { me: User; onSettingsSaved?
                         <strong>{model.display_name}</strong>
                         <small className="muted">{model.model_id}</small>
                         {model.is_default ? <span className="badge badge-accent">{t('admin.default')}</span> : null}
+                        {model.blocked_by === 'provider_disabled' ? <span className="badge badge-warn">{t('admin.blockedProvider')}</span> : null}
+                        {model.blocked_by && model.blocked_by !== 'provider_disabled' && model.blocked_by !== 'model_disabled' ? (
+                          <span className="badge badge-warn">{t('admin.blockedOther')}</span>
+                        ) : null}
                       </span>
                       <span className="model-actions">
                         <Switch checked={Boolean(model.enabled)} onChange={() => void toggleModel(model)} label={t('admin.enabled')} />
