@@ -14,6 +14,7 @@ import { adminRouter } from './routes/admin.js';
 import { githubRouter } from './routes/github.js';
 import { uploadsRouter } from './routes/uploads.js';
 import { oauthRouter, oauthAvailability } from './oauth.js';
+import { availability } from './aiState.js';
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });

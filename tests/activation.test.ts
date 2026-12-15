@@ -35,7 +35,6 @@ const PORT = 20000 + Math.floor(Math.random() * 2000);
 const BASE = `http://127.0.0.1:${PORT}`;
 
 let server: ChildProcess | null = null;
-let mockProvider: http.Server | null = null;
 let mockUrl = '';
 let cookie = '';
 
@@ -196,7 +195,6 @@ before(async () => {
 
 after(async () => {
   server?.kill();
-  mockProvider?.close();
   await new Promise((resolve) => setTimeout(resolve, 100));
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });

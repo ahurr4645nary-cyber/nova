@@ -442,7 +442,7 @@ export function AdminPanel({ me, onSettingsSaved }: { me: User; onSettingsSaved?
                   ) : null}
                   {provider.activation ? (
                     <span className="muted">
-                      {t('admin.modelsOn', { on: provider.activation.enabledModels, total: provider.activation.modelCount })}
+                      {provider.activation.enabledModels}/{provider.activation.modelCount} {t('admin.modelsOn')}
                     </span>
                   ) : null}
                   {provider.last_test_at ? (

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { db, logError, getSetting } from '../db.js';
 import { requireAuth } from '../auth.js';
 import { asyncRoute, fail, nowIso, rateLimit, estimateTokens, clamp } from '../util.js';
-import { buildPrompt, listEnabledModels, resolveModel } from '../context.js';
+import { buildPrompt, resolveModel } from '../context.js';
 import { publicModels } from '../aiState.js';
 import { streamCompletion, ProviderError } from '../ai.js';
 import { applyFileBlocks, extractFileBlocks, requireProject } from '../projectFiles.js';

@@ -77,7 +77,7 @@ function httpError(message: string, status: number, code: string) {
 export function resolveModel(ref: string | null | undefined, caller: Caller): ResolvedModel {
   const { model, state } = resolveCatalogModel(ref ?? null, caller);
   if (!model) {
-    const mapped = REASON_CODES[state.reason] ?? REASON_CODES.no_model_configured;
+    const mapped = REASON_CODES[state.reason] ?? REASON_CODES.no_providers;
     throw httpError(state.detail, mapped.status, mapped.code);
   }
   if (!model.available) {
