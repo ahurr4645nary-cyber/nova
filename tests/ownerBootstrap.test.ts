@@ -196,3 +196,10 @@ test('owner role persists across logout, login and server restart', async () => 
   const intruderRow = users.json.users.find((u: any) => u.email === 'intruder@example.test');
   assert.equal(intruderRow.role, 'user');
 });
+
+test('anonymous /api/bootstrap includes user: null', async () => {
+  const boot = await api('/api/bootstrap');
+  assert.equal(boot.status, 200, boot.text);
+  assert.equal('user' in boot.json, true, 'anonymous bootstrap must include user field');
+  assert.equal(boot.json.user, null);
+});

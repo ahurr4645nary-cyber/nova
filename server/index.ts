@@ -53,7 +53,7 @@ app.get('/api/bootstrap', (req, res) => {
       maxUploadMb: settings.maxUploadMb,
     },
     oauth: oauthAvailability(),
-    user: req.user,
+    user: req.user ?? null,
   });
 });
 
