@@ -332,36 +332,115 @@ chatRouter.post(
     let assistantText = '';
     let failed = false;
     let failureMessage = '';
+    let failureReason = '';
+    let activeModel = model;
+
+    // Administrator-controlled fallback routing (optional, disabled by default).
+    let routing: { enabled?: boolean; fallbacks?: Array<{ modelRowId?: string; priority?: number }>; triggers?: Record<string, boolean> } | null = null;
     try {
-      const messages = buildPrompt(verified.id, model, promptText);
-      for await (const chunk of streamCompletion(model.provider, {
-        model: model.modelId,
-        messages,
-        maxOutput: model.maxOutput,
-        temperature: Number(getSetting('temperature', '0.7')) || 0.7,
-        signal: controller.signal,
-      })) {
-        assistantText += chunk;
-        sendEvent('delta', { text: chunk });
+      const raw = getSetting('fallback_config', '');
+      if (raw) {
+        const parsedConfig = JSON.parse(raw) as typeof routing;
+        if (parsedConfig?.enabled) routing = parsedConfig;
       }
-    } catch (err) {
-      if (controller.signal.aborted && clientGone) {
-        // Client pressed stop or disconnected: keep partial text, do not log as a failure.
-      } else {
-        failed = true;
+    } catch {
+      routing = null;
+    }
+    const triggers = routing?.triggers ?? {};
+    const tryModels: Array<ReturnType<typeof resolveModel>> = [model];
+    if (routing) {
+      const fallbackRefs = (routing.fallbacks ?? [])
+        .slice()
+        .sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100))
+        .map((entry) => entry.modelRowId)
+        .filter((ref): ref is string => Boolean(ref) && ref !== model.modelRowId);
+      for (const ref of fallbackRefs) {
+        if (tryModels.length >= 4) break;
+        try {
+          tryModels.push(resolveModel(ref, user));
+        } catch {
+          // Fallback model disabled, unavailable or not permitted for this user: skip it.
+        }
+      }
+    }
+
+    const temperature = Number(getSetting('temperature', '0.7')) || 0.7;
+    for (let index = 0; index < tryModels.length; index += 1) {
+      const candidate = tryModels[index];
+      activeModel = candidate;
+      assistantText = '';
+      const messages = buildPrompt(verified.id, candidate, promptText);
+      try {
+        for await (const chunk of streamCompletion(candidate.provider, {
+          model: candidate.modelId,
+          messages,
+          maxOutput: candidate.maxOutput,
+          temperature,
+          signal: controller.signal,
+        })) {
+          assistantText += chunk;
+          sendEvent('delta', { text: chunk });
+        }
+        failed = false;
+        failureMessage = '';
+        if (index > 0) {
+          try {
+            db.prepare(
+              'INSERT INTO fallback_events (id, user_id, conversation_id, primary_model_id, used_model_id, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            ).run(newId('fev'), user.id, verified.id, model.modelRowId, candidate.modelRowId, failureReason, nowIso());
+          } catch (logErr) {
+            logError('chat.fallback_log', logErr instanceof Error ? logErr.message : String(logErr), null, user.id);
+          }
+        }
+        break;
+      } catch (err) {
+        if (controller.signal.aborted && clientGone) {
+          // Client pressed stop or disconnected: keep partial text, do not log as a failure.
+          break;
+        }
         failureMessage =
-          err instanceof ProviderError
-            ? err.message
-            : err instanceof Error
-              ? err.message
-              : 'The AI provider request failed.';
-        logError('chat.provider', failureMessage, { provider: model.providerName, model: model.modelId }, user.id);
+          err instanceof ProviderError ? err.message : err instanceof Error ? err.message : 'The AI provider request failed.';
+        const status = err instanceof ProviderError ? err.status : undefined;
+        failureReason =
+          status === 429
+            ? 'rate_limited'
+            : status === 404 || status === 400
+              ? 'model_unavailable'
+              : /timeout|timed out|aborted/i.test(failureMessage)
+                ? 'timeout'
+                : 'provider_failure';
+        const triggerName =
+          failureReason === 'rate_limited'
+            ? 'rateLimited'
+            : failureReason === 'timeout'
+              ? 'timeout'
+              : failureReason === 'model_unavailable'
+                ? 'modelUnavailable'
+                : 'providerFailure';
+        const allowed = triggers[triggerName] !== false;
+        const hasNext = index + 1 < tryModels.length;
+        if (!allowed || !hasNext) {
+          failed = true;
+          logError('chat.provider', failureMessage, { provider: candidate.providerName, model: candidate.modelId }, user.id);
+          break;
+        }
       }
     }
 
     const finalText = assistantText.trim();
     const finishedAt = nowIso();
     let assistantMessageId: string | null = null;
+    const tokensIn = estimateTokens(promptText);
+    const tokensOut = estimateTokens(assistantText);
+    const pricing = db
+      .prepare('SELECT input_price_per_million, output_price_per_million FROM ai_models WHERE id = ?')
+      .get(activeModel.modelRowId) as { input_price_per_million: number | null; output_price_per_million: number | null } | undefined;
+    let costMicros = 0;
+    let costSource = 'unavailable';
+    if (pricing && (pricing.input_price_per_million != null || pricing.output_price_per_million != null)) {
+      costMicros = Math.round((Number(pricing.input_price_per_million ?? 0) * tokensIn) + (Number(pricing.output_price_per_million ?? 0) * tokensOut));
+      costSource = 'estimated';
+    }
     try {
       const finish = db.transaction(() => {
         if (finalText) {
@@ -373,11 +452,11 @@ chatRouter.post(
             assistantMessageId,
             verified.id,
             assistantText,
-            model.modelRowId,
-            model.providerId,
+            activeModel.modelRowId,
+            activeModel.providerId,
             failed ? 'error' : 'complete',
             failed ? failureMessage : null,
-            estimateTokens(assistantText),
+            tokensOut,
             finishedAt,
           );
         }
@@ -388,18 +467,24 @@ chatRouter.post(
           user.id,
         );
         db.prepare(
-          `INSERT INTO usage_events (id, user_id, provider_id, model_ref, conversation_id, kind, tokens_in, tokens_out, ok, error, created_at)
-           VALUES (?, ?, ?, ?, ?, 'chat', ?, ?, ?, ?, ?)`,
+          `INSERT INTO usage_events (id, user_id, provider_id, model_ref, model_id, engine, conversation_id, kind, tokens_in, tokens_out, ok, error,
+                                    token_source, cost_micros, cost_source, request_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'chat', ?, ?, ?, ?, 'estimated', ?, ?, ?, ?)`,
         ).run(
           newId('use'),
           user.id,
-          model.providerId,
-          model.modelRowId,
+          activeModel.providerId,
+          activeModel.modelRowId,
+          activeModel.modelId,
+          activeModel.providerScope === 'local' ? 'local' : 'cloud',
           verified.id,
-          estimateTokens(promptText),
-          estimateTokens(assistantText),
+          tokensIn,
+          tokensOut,
           failed ? 0 : 1,
           failed ? failureMessage : null,
+          costMicros,
+          costSource,
+          body.clientRequestId ?? null,
           finishedAt,
         );
       });

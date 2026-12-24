@@ -135,7 +135,9 @@ export function evaluateRow(row: RawRow, caller: Caller | null, granted = false,
   const providerEnabled = row.provider_enabled === 1;
   const modelEnabled = row.model_enabled === 1;
   const hasKey = Boolean(row.api_key_enc);
-  const keyUsable = hasKey ? decryptSecret(row.api_key_enc) !== null : false;
+  // The administrator's local engine (Ollama through the secure local agent) may run
+  // without an API key; cloud and shared providers still require a usable credential.
+  const keyUsable = row.provider_scope === 'local' ? true : hasKey ? decryptSecret(row.api_key_enc) !== null : false;
 
   let accessGranted = true;
   if (row.provider_audience === 'admins') accessGranted = Boolean(caller && isAdminRole(caller.role));

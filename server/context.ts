@@ -11,6 +11,7 @@ export interface ResolvedModel {
   providerId: string;
   providerName: string;
   providerKind: ProviderKind;
+  providerScope: 'shared' | 'local' | 'cloud';
   contextWindow: number;
   maxOutput: number;
   ref: string;
@@ -89,7 +90,23 @@ export function resolveModel(ref: string | null | undefined, caller: Caller): Re
     | undefined;
   if (!provider) throw httpError('The selected provider no longer exists.', 409, 'provider_not_found');
   const apiKey = decryptSecret(provider.api_key_enc);
-  if (!apiKey) throw httpError(BLOCK_CODES.missing_key.message, 409, 'missing_api_key');
+  if (!apiKey && model.providerScope !== 'local') throw httpError(BLOCK_CODES.missing_key.message, 409, 'missing_api_key');
+  // Local providers are reached through the authenticated local-agent bridge, never direct HTTP.
+  if (model.providerScope === 'local') {
+    return {
+      modelRowId: model.id,
+      modelId: model.modelId,
+      displayName: model.displayName,
+      providerId: model.providerId,
+      providerName: model.providerName,
+      providerKind: 'openai_compatible',
+      providerScope: 'local',
+      contextWindow: model.contextWindow,
+      maxOutput: model.maxOutput,
+      ref: model.id,
+      provider: { kind: 'openai_compatible', baseUrl: model.providerBaseUrl, apiKey: apiKey ?? '', name: model.providerName, viaAgent: true },
+    };
+  }
   return {
     modelRowId: model.id,
     modelId: model.modelId,
@@ -100,7 +117,8 @@ export function resolveModel(ref: string | null | undefined, caller: Caller): Re
     contextWindow: model.contextWindow,
     maxOutput: model.maxOutput,
     ref: model.id,
-    provider: { kind: model.providerKind, baseUrl: model.providerBaseUrl, apiKey, name: model.providerName },
+    providerScope: model.providerScope,
+    provider: { kind: model.providerKind, baseUrl: model.providerBaseUrl, apiKey, name: model.providerName, viaAgent: model.providerScope === 'local' },
   };
 }
 
