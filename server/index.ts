@@ -12,6 +12,7 @@ import { chatRouter } from './routes/chat.js';
 import { projectsRouter, previewRouter } from './routes/projects.js';
 import { adminRouter } from './routes/admin.js';
 import { githubRouter } from './routes/github.js';
+import { adminUpgradeRouter, platformUpgradeRouter, agentRouter } from './routes/upgrades.js';
 import { uploadsRouter } from './routes/uploads.js';
 import { oauthRouter, oauthAvailability } from './oauth.js';
 import { availability } from './aiState.js';
@@ -62,7 +63,10 @@ app.use('/api/auth', authRouter);
 app.use('/api', oauthRouter);
 app.use('/api', chatRouter);
 app.use('/api', projectsRouter);
+app.use('/api/local-agent', agentRouter);
 app.use('/api/admin', adminRouter);
+app.use('/api/admin', adminUpgradeRouter);
+app.use('/api', platformUpgradeRouter);
 app.use('/api', githubRouter);
 app.use('/api', uploadsRouter);
 

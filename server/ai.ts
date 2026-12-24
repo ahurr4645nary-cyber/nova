@@ -1,3 +1,5 @@
+import { agentRequest } from './localAgent.js';
+
 /**
  * Unified AI provider layer.
  *
@@ -11,6 +13,8 @@ export interface ProviderConfig {
   baseUrl?: string | null;
   apiKey: string;
   name?: string;
+  /** Route inference through the authenticated local AI agent instead of direct HTTP. */
+  viaAgent?: boolean;
 }
 
 export interface ChatMessage {
@@ -88,6 +92,32 @@ function trimBaseUrl(baseUrl: string | null | undefined, fallback: string): stri
 }
 
 export async function* streamCompletion(provider: ProviderConfig, options: CompletionOptions): AsyncGenerator<string> {
+  if (provider.viaAgent) {
+    let result: unknown;
+    try {
+      result = await agentRequest('chat', {
+        path: '/v1/chat/completions',
+        body: {
+          model: options.model,
+          messages: options.messages,
+          stream: false,
+          max_tokens: options.maxOutput,
+          temperature: options.temperature ?? 0.4,
+        },
+      });
+    } catch (err) {
+      throw new ProviderError(err instanceof Error ? err.message : 'Local AI agent request failed', 503);
+    }
+    const parsed = result as {
+      choices?: Array<{ message?: { content?: string | null }; text?: string }>;
+      error?: { message?: string } | string;
+    };
+    if (typeof parsed?.error === 'string') throw new ProviderError(parsed.error, 502);
+    if (parsed?.error?.message) throw new ProviderError(parsed.error.message, 502);
+    const text = parsed?.choices?.[0]?.message?.content ?? parsed?.choices?.[0]?.text ?? '';
+    if (text) yield text;
+    return;
+  }
   switch (provider.kind) {
     case 'openai':
     case 'openai_compatible': {
@@ -202,6 +232,21 @@ export async function* streamCompletion(provider: ProviderConfig, options: Compl
 
 /** Verifies credentials against the provider and returns the models it advertises. */
 export async function listProviderModels(provider: ProviderConfig): Promise<string[]> {
+  if (provider.viaAgent) {
+    let result: unknown;
+    try {
+      result = await agentRequest('models', { path: '/v1/models' });
+    } catch (err) {
+      throw new ProviderError(err instanceof Error ? err.message : 'Local AI agent request failed', 503);
+    }
+    const parsed = result as { data?: Array<{ id?: string }>; models?: Array<{ name?: string }> };
+    const list = Array.isArray(parsed?.data)
+      ? parsed.data.map((m) => m.id)
+      : Array.isArray(parsed?.models)
+        ? parsed.models.map((m) => m.name)
+        : [];
+    return list.filter((id): id is string => Boolean(id)).sort();
+  }
   if (provider.kind === 'openai' || provider.kind === 'openai_compatible') {
     const base = trimBaseUrl(provider.baseUrl, 'https://api.openai.com/v1');
     const response = await fetch(`${base}/models`, { headers: { Authorization: `Bearer ${provider.apiKey}` } });
