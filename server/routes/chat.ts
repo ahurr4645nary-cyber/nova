@@ -336,11 +336,16 @@ chatRouter.post(
     let activeModel = model;
 
     // Administrator-controlled fallback routing (optional, disabled by default).
-    let routing: { enabled?: boolean; fallbacks?: Array<{ modelRowId?: string; priority?: number }>; triggers?: Record<string, boolean> } | null = null;
+    interface FallbackRoutingConfig {
+      enabled?: boolean;
+      fallbacks?: Array<{ modelRowId?: string; priority?: number }>;
+      triggers?: Record<string, boolean>;
+    }
+    let routing: FallbackRoutingConfig | null = null;
     try {
       const raw = getSetting('fallback_config', '');
       if (raw) {
-        const parsedConfig = JSON.parse(raw) as typeof routing;
+        const parsedConfig = JSON.parse(raw) as FallbackRoutingConfig;
         if (parsedConfig?.enabled) routing = parsedConfig;
       }
     } catch {

@@ -118,7 +118,7 @@ export function resolveModel(ref: string | null | undefined, caller: Caller): Re
     maxOutput: model.maxOutput,
     ref: model.id,
     providerScope: model.providerScope,
-    provider: { kind: model.providerKind, baseUrl: model.providerBaseUrl, apiKey, name: model.providerName, viaAgent: model.providerScope === 'local' },
+    provider: { kind: model.providerKind, baseUrl: model.providerBaseUrl, apiKey: apiKey ?? '', name: model.providerName, viaAgent: false },
   };
 }
 
