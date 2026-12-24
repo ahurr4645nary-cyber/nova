@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { db, logError } from '../db.js';
@@ -297,6 +298,249 @@ githubRouter.get(
       | undefined;
     if (!job) fail(404, 'Import job not found', 'job_not_found');
     res.json({ job });
+  }),
+);
+
+/* ------------------------------------------------------------------ */
+/* Publish project files back to GitHub (Git Data API, no clone)      */
+/* ------------------------------------------------------------------ */
+
+type ProjectFileRow = { path: string; content: string; size: number; is_binary: number };
+
+function gitBlobSha(content: string): string {
+  const buffer = Buffer.from(content, 'utf8');
+  return crypto.createHash('sha1').update(`blob ${buffer.length}\0`).update(buffer).digest('hex');
+}
+
+function publishableFiles(projectId: string, ownerId: string): ProjectFileRow[] {
+  const project = db.prepare('SELECT id FROM projects WHERE id = ? AND owner_id = ?').get(projectId, ownerId);
+  if (!project) fail(404, 'Project not found', 'project_not_found');
+  return db
+    .prepare('SELECT path, content, size, is_binary FROM project_files WHERE project_id = ? AND is_binary = 0 ORDER BY path ASC LIMIT 5000')
+    .all(projectId) as ProjectFileRow[];
+}
+
+async function remoteBranchHead(token: string, owner: string, repo: string, branch: string): Promise<{ sha: string; treeSha: string | null } | null> {
+  const refResponse = await fetch(`${API}/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': 'nova-ai-studio',
+    },
+  });
+  if (refResponse.status === 404) return null;
+  if (refResponse.status === 401) fail(401, 'GitHub rejected the stored token. Reconnect your GitHub account.', 'github_token_invalid');
+  if (refResponse.status === 403 || refResponse.status === 429) fail(429, 'GitHub denied access or rate limit reached.', 'github_rate_limited');
+  if (!refResponse.ok) fail(502, `GitHub request failed (${refResponse.status})`, 'github_error');
+  const ref = (await refResponse.json()) as { object?: { sha?: string } };
+  const sha = ref.object?.sha;
+  if (!sha) return null;
+  const commitResponse = await githubFetch(token, `/repos/${owner}/${repo}/git/commits/${sha}`);
+  const commit = (await commitResponse.json()) as { tree?: { sha?: string } };
+  return { sha, treeSha: commit.tree?.sha ?? null };
+}
+
+async function buildPublishPlan(token: string, owner: string, repo: string, branch: string | null, files: ProjectFileRow[]) {
+  let targetBranch = branch;
+  let repoInfo: { default_branch?: string; permissions?: { push?: boolean } } | null = null;
+  try {
+    const repoResponse = await githubFetch(token, `/repos/${owner}/${repo}`);
+    repoInfo = (await repoResponse.json()) as { default_branch?: string; permissions?: { push?: boolean } };
+  } catch (err) {
+    const status = (err as { status?: number }).status;
+    if (status !== 404) throw err;
+  }
+  if (!targetBranch) targetBranch = repoInfo?.default_branch || 'main';
+
+  const remotePaths = new Map<string, { sha: string }>();
+  const head = repoInfo ? await remoteBranchHead(token, owner, repo, targetBranch) : null;
+  if (head?.treeSha) {
+    const treeResponse = await githubFetch(token, `/repos/${owner}/${repo}/git/trees/${head.treeSha}?recursive=1`);
+    const tree = (await treeResponse.json()) as { tree: Array<{ path: string; type: string; mode: string; sha: string }> };
+    for (const entry of tree.tree) {
+      if (entry.type === 'blob' && entry.mode !== '120000') remotePaths.set(entry.path, { sha: entry.sha });
+    }
+  }
+
+  const added: Array<{ path: string; size: number }> = [];
+  const modified: Array<{ path: string; size: number }> = [];
+  const unchanged: string[] = [];
+  const localPaths = new Set<string>();
+  for (const file of files) {
+    localPaths.add(file.path);
+    const localSha = gitBlobSha(file.content);
+    const remote = remotePaths.get(file.path);
+    if (!remote) added.push({ path: file.path, size: file.size });
+    else if (remote.sha !== localSha) modified.push({ path: file.path, size: file.size });
+    else unchanged.push(file.path);
+  }
+  const deleted = [...remotePaths.keys()].filter((p) => !localPaths.has(p)).map((p) => ({ path: p }));
+  return { branch: targetBranch, repoExists: Boolean(repoInfo), head, added, modified, deleted, unchanged, canPush: repoInfo?.permissions?.push !== false };
+}
+
+githubRouter.get(
+  '/github/repos/:owner/:repo/branches',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const connection = connectionFor(req.user!.id);
+    if (!connection) fail(400, 'Connect your GitHub account first', 'github_not_connected');
+    const token = decryptSecret(connection!.access_token_enc);
+    if (!token) fail(400, 'The stored GitHub token cannot be decrypted. Reconnect your account.', 'github_token_invalid');
+    const response = await githubFetch(token!, `/repos/${req.params.owner}/${req.params.repo}/branches?per_page=100`);
+    const branches = (await response.json()) as Array<{ name: string; protected?: boolean }>;
+    res.json({ branches: branches.map((b) => ({ name: b.name, protected: Boolean(b.protected) })) });
+  }),
+);
+
+githubRouter.post(
+  '/github/publish/preview',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const connection = connectionFor(req.user!.id);
+    if (!connection) fail(400, 'Connect your GitHub account first', 'github_not_connected');
+    const token = decryptSecret(connection!.access_token_enc);
+    if (!token) fail(400, 'The stored GitHub token cannot be decrypted. Reconnect your account.', 'github_token_invalid');
+    const schema = z.object({
+      projectId: z.string().min(1).max(64),
+      owner: z.string().min(1).max(120),
+      repo: z.string().min(1).max(200),
+      branch: z.string().min(1).max(200).optional(),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, 'Project, repository owner and name are required', 'invalid_input');
+    const files = publishableFiles(parsed.data.projectId, req.user!.id);
+    if (files.length === 0) fail(400, 'The project has no text files to publish', 'empty_project');
+    const plan = await buildPublishPlan(token!, parsed.data.owner, parsed.data.repo, parsed.data.branch ?? null, files);
+    res.json({ ...plan, total: files.length });
+  }),
+);
+
+githubRouter.post(
+  '/github/publish',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const connection = connectionFor(req.user!.id);
+    if (!connection) fail(400, 'Connect your GitHub account first', 'github_not_connected');
+    const token = decryptSecret(connection!.access_token_enc);
+    if (!token) fail(400, 'The stored GitHub token cannot be decrypted. Reconnect your account.', 'github_token_invalid');
+    const schema = z.object({
+      projectId: z.string().min(1).max(64),
+      owner: z.string().min(1).max(120),
+      repo: z.string().min(1).max(200),
+      branch: z.string().min(1).max(200).optional(),
+      message: z.string().min(1).max(300).optional(),
+      confirm: z.literal(true),
+      createRepo: z.boolean().optional(),
+      private: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, 'Confirm publishing with a project, repository and confirm=true', 'invalid_input');
+    const { owner, repo, projectId } = parsed.data;
+    const files = publishableFiles(projectId, req.user!.id);
+    if (files.length === 0) fail(400, 'The project has no text files to publish', 'empty_project');
+
+    if (parsed.data.createRepo) {
+      const existing = await fetch(`${API}/repos/${owner}/${repo}`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'nova-ai-studio' },
+      });
+      if (existing.status === 404) {
+        const createResponse = await fetch(`${API}/user/repos`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/vnd.github+json',
+            'Content-Type': 'application/json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'nova-ai-studio',
+          },
+          body: JSON.stringify({ name: repo, private: Boolean(parsed.data.private), auto_init: true }),
+        });
+        if (!createResponse.ok) {
+          const payload = (await createResponse.json().catch(() => ({}))) as { message?: string };
+          fail(createResponse.status === 422 ? 409 : 502, payload.message || `GitHub repository creation failed (${createResponse.status})`, 'github_create_failed');
+        }
+      } else if (!existing.ok) {
+        fail(502, `GitHub repository lookup failed (${existing.status})`, 'github_error');
+      }
+    }
+
+    const plan = await buildPublishPlan(token!, owner, repo, parsed.data.branch ?? null, files);
+    const branch = plan.branch;
+    const changes = [...plan.added.map((f) => ({ ...f, kind: 'added' })), ...plan.modified.map((f) => ({ ...f, kind: 'modified' })), ...plan.deleted.map((f) => ({ path: f.path, size: 0, kind: 'deleted' }))];
+    if (changes.length === 0) {
+      res.json({ ok: true, noChanges: true, branch, commitSha: plan.head?.sha ?? null, htmlUrl: `https://github.com/${owner}/${repo}` });
+      return;
+    }
+
+    let baseTree: string | undefined = undefined;
+    let parentSha: string | undefined = undefined;
+    if (plan.head?.treeSha) {
+      baseTree = plan.head.treeSha;
+      parentSha = plan.head.sha;
+    } else if (plan.repoExists) {
+      // New branch from the default branch's current head.
+      const repoResponse = await githubFetch(token!, `/repos/${owner}/${repo}`);
+      const info = (await repoResponse.json()) as { default_branch: string };
+      const defaultHead = await remoteBranchHead(token!, owner, repo, info.default_branch);
+      if (defaultHead?.treeSha) {
+        baseTree = defaultHead.treeSha;
+        parentSha = defaultHead.sha;
+      }
+    }
+
+    const treeEntries: Array<Record<string, unknown>> = [];
+    const filesToWrite = files.filter((file) => changes.some((c) => c.path === file.path && c.kind !== 'deleted'));
+    for (const file of filesToWrite) {
+      const blobResponse = await githubFetch(token!, `/repos/${owner}/${repo}/git/blobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: file.content, encoding: 'utf-8' }),
+      });
+      const blob = (await blobResponse.json()) as { sha: string };
+      treeEntries.push({ path: file.path.replace(/^\/+/, ''), mode: '100644', type: 'blob', sha: blob.sha });
+    }
+    for (const del of plan.deleted) {
+      treeEntries.push({ path: del.path, mode: '100644', type: 'blob', sha: null });
+    }
+
+    const treeResponse = await githubFetch(token!, `/repos/${owner}/${repo}/git/trees`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ base_tree: baseTree, tree: treeEntries }),
+    });
+    const tree = (await treeResponse.json()) as { sha: string };
+    const message = parsed.data.message?.trim() || `Publish project from NOVA (${new Date().toISOString()})`;
+    const commitResponse = await githubFetch(token!, `/repos/${owner}/${repo}/git/commits`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message, tree: tree.sha, parents: parentSha ? [parentSha] : [] }),
+    });
+    const commit = (await commitResponse.json()) as { sha: string };
+
+    if (plan.head) {
+      await githubFetch(token!, `/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sha: commit.sha, force: false }),
+      });
+    } else {
+      await githubFetch(token!, `/repos/${owner}/${repo}/git/refs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: commit.sha }),
+      });
+    }
+
+    res.json({
+      ok: true,
+      branch,
+      commitSha: commit.sha,
+      htmlUrl: `https://github.com/${owner}/${repo}/tree/${encodeURIComponent(branch)}`,
+      added: plan.added.length,
+      modified: plan.modified.length,
+      deleted: plan.deleted.length,
+    });
   }),
 );
 
