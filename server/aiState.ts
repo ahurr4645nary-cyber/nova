@@ -1,6 +1,7 @@
 import { db } from './db.js';
 import { decryptSecret } from './crypto.js';
 import type { ProviderKind } from './ai.js';
+import { decideModelAccess, loadAccessContext, preferredModelForUser, type AccessContext } from './access.js';
 
 /**
  * SINGLE SOURCE OF TRUTH for AI provider/model activation.
@@ -101,9 +102,10 @@ export function isAdminRole(role: string | undefined | null): boolean {
 
 function hasLocalGrant(userId: string): boolean {
   const row = db
-    .prepare("SELECT 1 AS ok FROM local_ai_access WHERE user_id = ? AND status = 'granted'")
-    .get(userId) as { ok: number } | undefined;
-  return Boolean(row);
+    .prepare("SELECT expires_at FROM local_ai_access WHERE user_id = ? AND status = 'granted'")
+    .get(userId) as { expires_at: string | null } | undefined;
+  if (!row) return false;
+  return !row.expires_at || row.expires_at > new Date().toISOString();
 }
 
 /**
@@ -129,7 +131,7 @@ export function readCatalog(): RawRow[] {
  * Order matters: an explicit administrator switch always wins, then the model's
  * own switch, then credential usability, then per-user engine access.
  */
-export function evaluateRow(row: RawRow, caller: Caller | null, granted = false): CatalogModel {
+export function evaluateRow(row: RawRow, caller: Caller | null, granted = false, accessCtx?: AccessContext): CatalogModel {
   const providerEnabled = row.provider_enabled === 1;
   const modelEnabled = row.model_enabled === 1;
   const hasKey = Boolean(row.api_key_enc);
@@ -138,6 +140,12 @@ export function evaluateRow(row: RawRow, caller: Caller | null, granted = false)
   let accessGranted = true;
   if (row.provider_audience === 'admins') accessGranted = Boolean(caller && isAdminRole(caller.role));
   else if (row.provider_audience === 'invited') accessGranted = Boolean(caller && (isAdminRole(caller.role) || granted));
+  // Model access control (groups, account mode, individual overrides) is evaluated
+  // for every caller so the selector and direct send requests share one rule.
+  if (caller && !isAdminRole(caller.role)) {
+    const ctx = accessCtx ?? loadAccessContext(caller);
+    if (!decideModelAccess(ctx, row.id).allowed) accessGranted = false;
+  }
 
   let blockedBy: BlockReason | null = null;
   if (!providerEnabled) blockedBy = 'provider_disabled';
@@ -170,7 +178,8 @@ export function evaluateRow(row: RawRow, caller: Caller | null, granted = false)
 /** Full catalog with per-model availability, for the caller. */
 export function catalogFor(caller: Caller | null): CatalogModel[] {
   const granted = caller ? hasLocalGrant(caller.id) : false;
-  return readCatalog().map((row) => evaluateRow(row, caller, granted));
+  const ctx = loadAccessContext(caller);
+  return readCatalog().map((row) => evaluateRow(row, caller, granted, ctx));
 }
 
 function countsFor(catalog: CatalogModel[], providers: Array<{ enabled: number }>): AvailabilityCounts {
@@ -264,6 +273,7 @@ export function publicModels(caller: Caller | null) {
  */
 export function resolveCatalogModel(ref: string | null | undefined, caller: Caller) {
   const granted = hasLocalGrant(caller.id);
+  const ctx = loadAccessContext(caller);
   const rows = readCatalog();
   let raw: RawRow | undefined;
   if (ref) {
@@ -271,11 +281,16 @@ export function resolveCatalogModel(ref: string | null | undefined, caller: Call
   }
   if (!raw) {
     const state = availability(caller);
-    const preferred = state.models.find((model) => model.isDefault) ?? state.models[0];
+    const preferredId = preferredModelForUser(ctx);
+    const preferred =
+      (preferredId ? state.models.find((model) => model.id === preferredId) : undefined) ??
+      state.models.find((model) => model.isDefault) ??
+      state.models[0];
     if (preferred) {
       raw = rows.find((row) => row.id === preferred.id);
     }
   }
   if (!raw) return { model: null, state: availability(caller) };
-  return { model: evaluateRow(raw, caller, granted), state: availability(caller) };
+  const state = availability(caller);
+  return { model: evaluateRow(raw, caller, granted, ctx), state };
 }
