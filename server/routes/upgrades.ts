@@ -8,19 +8,17 @@ import { db, getSetting, logError, setSetting } from '../db.js';
 import { requireAdmin, requireAuth } from '../auth.js';
 import { asyncRoute, fail, nowIso, clamp, estimateTokens } from '../util.js';
 import { decryptSecret, newId } from '../crypto.js';
-import { DATA_DIR, UPLOAD_DIR, DB_FILE, PORT, NODE_ENV, LIMITS } from '../env.js';
-import { catalogFor, availability } from '../aiState.js';
+import { DATA_DIR, UPLOAD_DIR, DB_FILE, PORT, NODE_ENV } from '../env.js';
+import { catalogFor } from '../aiState.js';
 import { loadAccessContext, localGrantStatus } from '../access.js';
 import { listProviderModels, streamCompletion, type ProviderConfig, type ProviderKind } from '../ai.js';
 import {
   agentStatus,
-  agentTokenConfigured,
   createAgentToken,
   revokeAgentToken,
   verifyAgentToken,
   nextJobForAgent,
   consumeAgentJob,
-  requeueJob,
   completeJob,
   touchAgent,
 } from '../localAgent.js';
@@ -565,7 +563,7 @@ adminUpgradeRouter.post(
       for await (const chunk of streamCompletion(provider, {
         model: row.model_id,
         messages: [{ role: 'user', content: 'Reply with the single word OK.' }],
-        maxTokens: 16,
+        maxOutput: 16,
         temperature: 0,
       })) {
         text += chunk;
@@ -867,16 +865,48 @@ adminUpgradeRouter.post(
     let backupHandle: Database.Database | null = null;
     try {
       backupHandle = new Database(file, { readonly: true, fileMustExist: true });
-      const image = backupHandle.serialize();
-      backupHandle.close();
-      backupHandle = null;
-      db.pragma('wal_checkpoint(TRUNCATE)');
-      db.deserialize(image);
+      const backupTables = backupHandle
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .all() as Array<{ name: string }>;
+      const currentTables = new Set(
+        (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as Array<{ name: string }>).map((t) => t.name),
+      );
+      db.pragma('foreign_keys = OFF');
+      db.prepare('ATTACH DATABASE ? AS bak').run(file);
+      try {
+        const restoreTx = db.transaction(() => {
+          for (const { name: table } of backupTables) {
+            const safe = table.replace(/"/g, '""');
+            if (!currentTables.has(table)) {
+              const createSql = (
+                backupHandle!.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) as { sql?: string } | undefined
+              )?.sql;
+              if (createSql) db.exec(createSql);
+            }
+            const targetCols = (db.prepare(`PRAGMA table_info("${safe}")`).all() as Array<{ name: string }>).map((c) => c.name);
+            const sourceCols = new Set(
+              (backupHandle!.prepare(`PRAGMA table_info("${safe}")`).all() as Array<{ name: string }>).map((c) => c.name),
+            );
+            const cols = targetCols.filter((c) => sourceCols.has(c));
+            if (!cols.length) continue;
+            const colList = cols.map((c) => `"${c.replace(/"/g, '""')}"`).join(', ');
+            db.prepare(`DELETE FROM "${safe}"`).run();
+            db.prepare(`INSERT INTO "${safe}" (${colList}) SELECT ${colList} FROM bak."${safe}"`).run();
+          }
+        });
+        restoreTx();
+      } finally {
+        db.exec('DETACH DATABASE bak');
+      }
       db.pragma('foreign_keys = ON');
       db.pragma('journal_mode = WAL');
       db.pragma('busy_timeout = 5000');
+      const fkViolations = db.pragma('foreign_key_check') as Array<{ table: string }>;
+      if (fkViolations.length > 0) throw new Error(`Restored data failed foreign-key check (${fkViolations[0]?.table ?? 'unknown table'})`);
       const ok = (db.prepare('SELECT 1 AS ok').get() as { ok: number }).ok === 1;
       if (!ok) throw new Error('Restored database did not respond');
+      backupHandle?.close();
+      backupHandle = null;
       logError('admin.backup_restore', `Restored database from backup ${name}`, { backup: name, preRestore: preRestoreName }, req.user!.id);
       res.json({ ok: true, restored: name, safetyBackup: preRestoreName, validation });
     } catch (err) {
@@ -1070,7 +1100,7 @@ adminUpgradeRouter.post(
         for await (const chunk of streamCompletion(config, {
           model: row.model_id,
           messages: [{ role: 'user', content: parsed.data.prompt }],
-          maxTokens: Math.min(maxTokens, row.max_output || maxTokens),
+          maxOutput: Math.min(maxTokens, row.max_output || maxTokens),
           temperature: 0.2,
         })) {
           output += chunk;
