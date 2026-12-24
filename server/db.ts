@@ -236,6 +236,101 @@ const MIGRATIONS: Array<(d: Database.Database) => void> = [
       CREATE INDEX IF NOT EXISTS usage_events_provider_idx ON usage_events(provider_id, created_at DESC);
     `);
   },
+  /**
+   * Core platform upgrade: automatic protocol detection state, per-model pricing
+   * for cost intelligence, model access-control groups/assignments, local AI
+   * invitation lifecycle, evaluation lab runs and fallback audit trails.
+   * Strictly additive: existing rows and defaults stay valid.
+   */
+  (d) => {
+    d.exec(`
+      ALTER TABLE ai_providers ADD COLUMN protocol_auto INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE ai_providers ADD COLUMN detected_kind TEXT;
+      ALTER TABLE ai_providers ADD COLUMN detected_at TEXT;
+
+      ALTER TABLE ai_models ADD COLUMN input_price_per_million REAL;
+      ALTER TABLE ai_models ADD COLUMN output_price_per_million REAL;
+
+      ALTER TABLE local_ai_access ADD COLUMN expires_at TEXT;
+      ALTER TABLE local_ai_access ADD COLUMN invitation_token TEXT;
+
+      ALTER TABLE usage_events ADD COLUMN token_source TEXT NOT NULL DEFAULT 'estimated';
+      ALTER TABLE usage_events ADD COLUMN cost_micros INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE usage_events ADD COLUMN cost_source TEXT NOT NULL DEFAULT 'unavailable';
+      ALTER TABLE usage_events ADD COLUMN request_id TEXT;
+
+      CREATE TABLE IF NOT EXISTS model_groups (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        description TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        fixed_model_id TEXT REFERENCES ai_models(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS model_group_members (
+        group_id TEXT NOT NULL REFERENCES model_groups(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (group_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS model_group_members_user_idx ON model_group_members(user_id);
+
+      CREATE TABLE IF NOT EXISTS model_group_models (
+        group_id TEXT NOT NULL REFERENCES model_groups(id) ON DELETE CASCADE,
+        model_id TEXT NOT NULL REFERENCES ai_models(id) ON DELETE CASCADE,
+        effect TEXT NOT NULL DEFAULT 'allow' CHECK (effect IN ('allow','deny')),
+        expires_at TEXT,
+        PRIMARY KEY (group_id, model_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS user_model_access (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        mode TEXT NOT NULL DEFAULT 'inherit' CHECK (mode IN ('inherit','fixed','approved','individual')),
+        fixed_model_id TEXT REFERENCES ai_models(id) ON DELETE SET NULL,
+        default_model_id TEXT REFERENCES ai_models(id) ON DELETE SET NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        expires_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS user_model_permissions (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        model_id TEXT NOT NULL REFERENCES ai_models(id) ON DELETE CASCADE,
+        effect TEXT NOT NULL CHECK (effect IN ('allow','deny')),
+        expires_at TEXT,
+        note TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, model_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS eval_runs (
+        id TEXT PRIMARY KEY,
+        created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        prompt TEXT NOT NULL,
+        max_tokens INTEGER NOT NULL DEFAULT 256,
+        status TEXT NOT NULL DEFAULT 'complete',
+        results TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS fallback_events (
+        id TEXT PRIMARY KEY,
+        user_id TEXT,
+        conversation_id TEXT,
+        primary_model_id TEXT,
+        used_model_id TEXT,
+        reason TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS fallback_events_created_idx ON fallback_events(created_at DESC);
+
+      CREATE INDEX IF NOT EXISTS usage_events_model_idx ON usage_events(model_id, created_at DESC);
+    `);
+  },
 ];
 
 export function migrate(): void {
