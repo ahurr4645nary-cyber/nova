@@ -12,6 +12,15 @@ export class ApiError extends Error {
 
 const BASE = '/api';
 
+/** Tells the app shell that the session is gone (expired, signed out elsewhere or storage reset). */
+function notifyUnauthorized(): void {
+  try {
+    window.dispatchEvent(new CustomEvent('nova:unauthorized'));
+  } catch {
+    /* non-browser environment */
+  }
+}
+
 async function parseError(response: Response): Promise<ApiError> {
   let message = `Request failed (${response.status})`;
   let code: string | undefined;
@@ -36,7 +45,11 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   } catch {
     throw new ApiError('Network error — check your connection and try again.', 0, 'network_error');
   }
-  if (!response.ok) throw await parseError(response);
+  if (!response.ok) {
+    const error = await parseError(response);
+    if (response.status === 401 && !path.startsWith('/auth/')) notifyUnauthorized();
+    throw error;
+  }
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
 }
@@ -64,11 +77,22 @@ export interface ChatSendPayload {
 }
 
 export interface ChatStreamHandlers {
-  onStart?: (data: { conversationId: string; userMessageId: string; model: { ref: string; id: string; name: string; provider: string } }) => void;
+  onStart?: (data: {
+    conversationId: string;
+    userMessageId: string;
+    projectId?: string | null;
+    model: { ref: string; id: string; name: string; provider: string };
+  }) => void;
   onDelta?: (text: string) => void;
-  onFiles?: (applied: string[]) => void;
+  onFiles?: (applied: string[], projectId?: string | null) => void;
   onError?: (data: { message: string; code?: string; retryable?: boolean }) => void;
-  onDone?: (data: { conversationId: string; messageId: string | null; stopped: boolean; appliedFiles: string[] }) => void;
+  onDone?: (data: {
+    conversationId: string;
+    messageId: string | null;
+    projectId?: string | null;
+    stopped: boolean;
+    appliedFiles: string[];
+  }) => void;
 }
 
 /**
@@ -94,13 +118,17 @@ export async function sendChatMessage(
     throw new ApiError('Network error — the message was not delivered.', 0, 'network_error');
   }
 
-  if (!response.ok) throw await parseError(response);
+  if (!response.ok) {
+    const error = await parseError(response);
+    if (response.status === 401) notifyUnauthorized();
+    throw error;
+  }
   const contentType = response.headers.get('content-type') ?? '';
   if (!contentType.includes('text/event-stream')) {
     // Idempotent duplicate submission: the server replies with JSON instead of a stream.
     const data = (await response.json()) as { duplicate?: boolean; conversationId?: string; userMessage?: { id: string } };
     if (data.duplicate) {
-      handlers.onStart?.({ conversationId: data.conversationId ?? '', userMessageId: data.userMessage?.id ?? '', model: { ref: '', id: '', name: '', provider: '' } });
+      handlers.onStart?.({ conversationId: data.conversationId ?? '', userMessageId: data.userMessage?.id ?? '', projectId: null, model: { ref: '', id: '', name: '', provider: '' } });
       handlers.onDone?.({ conversationId: data.conversationId ?? '', messageId: null, stopped: false, appliedFiles: [] });
       return;
     }
@@ -134,14 +162,24 @@ export async function sendChatMessage(
       case 'delta':
         handlers.onDelta?.((data as { text?: string }).text ?? '');
         break;
-      case 'files':
-        handlers.onFiles?.((data as { applied?: string[] }).applied ?? []);
+      case 'files': {
+        const fileData = data as { applied?: string[]; projectId?: string | null };
+        handlers.onFiles?.(fileData.applied ?? [], fileData.projectId ?? null);
         break;
+      }
       case 'error':
         handlers.onError?.(data as { message: string; code?: string; retryable?: boolean });
         break;
       case 'done':
-        handlers.onDone?.(data as { conversationId: string; messageId: string | null; stopped: boolean; appliedFiles: string[] });
+        handlers.onDone?.(
+          data as {
+            conversationId: string;
+            messageId: string | null;
+            projectId?: string | null;
+            stopped: boolean;
+            appliedFiles: string[];
+          },
+        );
         break;
       default:
         break;

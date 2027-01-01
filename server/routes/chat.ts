@@ -8,7 +8,7 @@ import { asyncRoute, fail, nowIso, rateLimit, estimateTokens, clamp } from '../u
 import { buildPrompt, resolveModel } from '../context.js';
 import { publicModels } from '../aiState.js';
 import { streamCompletion, ProviderError } from '../ai.js';
-import { applyFileBlocks, extractFileBlocks, requireProject } from '../projectFiles.js';
+import { applyFileBlocks, extractFileBlocks, requireProject, createProject } from '../projectFiles.js';
 import { UPLOAD_DIR, LIMITS } from '../env.js';
 import { newId } from '../crypto.js';
 
@@ -187,6 +187,42 @@ interface Attachment {
 
 const TEXT_KINDS = new Set(['code', 'document']);
 
+const BUILD_INTENT = /\b(create|build|make|generate|develop|design|scaffold|code)\b|اعمل|اصنع|ابن|انشئ|أنشئ|صمم/i;
+const BUILD_TARGET = /\b(app|application|website|web app|site|landing|page|calculator|dashboard|todo|game|portfolio|form|component|clone|ui|html|css|js|react)\b|تطبيق|موقع|صفحة|لعبة|حاسبة/i;
+
+/** True when the user is asking NOVA to build or change an application (not just chatting). */
+function isBuildRequest(text: string): boolean {
+  return BUILD_INTENT.test(text) && BUILD_TARGET.test(text);
+}
+
+/**
+ * Rejects generated files that are actually NOVA's own admin/app shell or calls to NOVA's
+ * internal authenticated APIs. Those are infrastructure documents, not generated project code.
+ */
+function isNovaInfrastructureDocument(content: string): boolean {
+  return (
+    /src=["']\/assets\/index-[^"']+\.js["']/.test(content) ||
+    /\/api\/(auth|chat|admin|local-agent)\b/.test(content) ||
+    /id=["']root["'][^>]*>\s*<\/?div[^>]*>\s*<script[^>]+\/assets\//.test(content)
+  );
+}
+
+/**
+ * Fallback for models that ignore the file protocol and paste one HTML document in chat:
+ * keeps the preview workflow working by treating a complete HTML document as index.html.
+ */
+function fallbackHtmlDocument(text: string): { path: string; content: string } | null {
+  const fenced = text.match(/```(?:html)?[ \t]*\n([\s\S]*?)```/i);
+  if (fenced && /<!doctype html|<html[\s>]/i.test(fenced[1])) {
+    return { path: 'index.html', content: fenced[1].trim() };
+  }
+  const start = text.search(/<!doctype html|<html[\s>]/i);
+  if (start === -1) return null;
+  const endMatch = /<\/html>/i.exec(text.slice(start));
+  if (!endMatch) return null;
+  return { path: 'index.html', content: text.slice(start, start + endMatch.index + endMatch[0].length).trim() };
+}
+
 function attachmentContext(ownerId: string, ids: string[]): { text: string; ids: string[] } {
   if (ids.length === 0) return { text: '', ids: [] };
   const placeholders = ids.map(() => '?').join(',');
@@ -265,6 +301,17 @@ chatRouter.post(
       return;
     }
 
+    // Build requests in a fresh chat get a real project so generated files are applied
+    // to the workspace and rendered by the live preview instead of sitting in chat text.
+    let autoCreatedProjectId: string | null = null;
+    if (!conversation.project_id && !existing && isBuildRequest(body.content)) {
+      const projectName = body.content.replace(/\s+/g, ' ').trim().slice(0, 60) || 'New project';
+      const created = createProject(user.id, { name: projectName, description: 'Generated from chat', template: 'blank' });
+      db.prepare('UPDATE conversations SET project_id = ? WHERE id = ? AND owner_id = ?').run(created.id, conversation.id, user.id);
+      autoCreatedProjectId = created.id;
+      conversation = ownedConversation(conversation.id, user.id);
+    }
+
     const now = nowIso();
     let userMessageId = existing?.id ?? '';
     const persistUserMessage = db.transaction(() => {
@@ -326,6 +373,7 @@ chatRouter.post(
     sendEvent('start', {
       conversationId: verified.id,
       userMessageId,
+      projectId: verified.project_id ?? null,
       model: { ref: model.modelRowId, id: model.modelId, name: model.displayName, provider: model.providerName },
     });
 
@@ -502,16 +550,27 @@ chatRouter.post(
     }
 
     let appliedFiles: string[] = [];
-    if (!failed && finalText && verified.project_id) {
+    const currentProjectId = ownedConversation(verified.id, user.id).project_id;
+    if (!failed && finalText && currentProjectId) {
       try {
-        const blocks = extractFileBlocks(assistantText);
-        if (blocks.length > 0) appliedFiles = applyFileBlocks(verified.project_id, blocks);
+        let blocks = extractFileBlocks(assistantText).filter((block) => !isNovaInfrastructureDocument(block.content));
+        if (blocks.length === 0) {
+          const fallback = fallbackHtmlDocument(assistantText);
+          if (fallback && !isNovaInfrastructureDocument(fallback.content)) blocks = [fallback];
+        }
+        if (blocks.length > 0) {
+          // A project auto-created for this reply starts empty so stale template files do not linger.
+          if (autoCreatedProjectId === currentProjectId) {
+            db.prepare('DELETE FROM project_files WHERE project_id = ?').run(currentProjectId);
+          }
+          appliedFiles = applyFileBlocks(currentProjectId, blocks);
+        }
       } catch (err) {
         logError('chat.apply_files', err instanceof Error ? err.message : String(err), null, user.id);
       }
     }
 
-    if (appliedFiles.length > 0) sendEvent('files', { applied: appliedFiles });
+    if (appliedFiles.length > 0) sendEvent('files', { applied: appliedFiles, projectId: currentProjectId });
 
     if (failed) {
       sendEvent('error', { message: failureMessage, code: 'provider_error', retryable: true });
@@ -519,6 +578,7 @@ chatRouter.post(
       sendEvent('done', {
         conversationId: verified.id,
         messageId: assistantMessageId,
+        projectId: currentProjectId,
         stopped: clientGone,
         appliedFiles,
       });
