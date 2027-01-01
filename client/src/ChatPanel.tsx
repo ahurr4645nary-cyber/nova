@@ -75,7 +75,7 @@ export function ChatPanel({
   const [uploading, setUploading] = useState(false);
   const [listening, setListening] = useState(false);
   const [appliedFiles, setAppliedFiles] = useState<string[]>([]);
-  const [lastFailed, setLastFailed] = useState<{ content: string; attachmentIds: string[] } | null>(null);
+  const [lastFailed, setLastFailed] = useState<{ content: string; attachmentIds: string[]; requestId: string } | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -203,8 +203,10 @@ export function ChatPanel({
     }
   };
 
-  const runStream = async (content: string, attachmentIds: string[], options: { retry?: boolean } = {}) => {
-    const requestId = newRequestId();
+  const runStream = async (content: string, attachmentIds: string[], options: { retry?: boolean; requestId?: string } = {}) => {
+    // A safe retry reuses the original client request id so the server reuses the stored
+    // user message instead of inserting a duplicate.
+    const requestId = options.requestId ?? newRequestId();
     const currentConversation = conversationIdRef.current;
     const tempId = `temp-${requestId}`;
     const optimistic: ChatMessage = {
@@ -222,7 +224,7 @@ export function ChatPanel({
     setStreamError(null);
     setStreamText('');
     setAppliedFiles([]);
-    setMessages((current) => [...current, optimistic]);
+    if (!options.retry) setMessages((current) => [...current, optimistic]);
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -288,7 +290,7 @@ export function ChatPanel({
       abortRef.current = null;
       setSending(false);
       setStreamText('');
-      setLastFailed(failure ? { content, attachmentIds } : null);
+      setLastFailed(failure ? { content, attachmentIds, requestId } : null);
       const targetId = streamedConversationId || conversationIdRef.current;
       if (targetId) {
         await loadMessages(targetId);
@@ -325,7 +327,7 @@ export function ChatPanel({
   const retryLast = async () => {
     if (!lastFailed || sending) return;
     setLastFailed(null);
-    await runStream(lastFailed.content, lastFailed.attachmentIds, { retry: true });
+    await runStream(lastFailed.content, lastFailed.attachmentIds, { retry: true, requestId: lastFailed.requestId });
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {

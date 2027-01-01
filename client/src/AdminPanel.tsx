@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from './api';
 import { useI18n } from './i18n';
 import type { User } from './types';
@@ -93,6 +93,9 @@ export function AdminPanel({ me, onSettingsSaved }: { me: User; onSettingsSaved?
   const [logs, setLogs] = useState<LogRow[]>([]);
   const [status, setStatus] = useState<Record<string, unknown> | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const loadRef = useRef<(() => Promise<void>) | null>(null);
+  const autoRetry = useRef(0);
   const [saving, setSaving] = useState(false);
 
   const [providerModal, setProviderModal] = useState(false);
@@ -118,12 +121,27 @@ export function AdminPanel({ me, onSettingsSaved }: { me: User; onSettingsSaved?
       const data = await api.get<Overview>('/admin/overview');
       setOverview(data);
       setSettings(data.settings);
+      setLoadError(null);
+      autoRetry.current = 0;
     } catch (err) {
-      toast.push(err instanceof ApiError ? err.message : t('common.error'), 'error');
+      const message = err instanceof ApiError ? err.message : t('common.error');
+      setLoadError(message);
+      toast.push(message, 'error');
+      // First open after a container wake-up can hit a transient 5xx/network failure.
+      // Retry automatically once instead of leaving the Overview/Settings blank until Refresh.
+      const transient = !(err instanceof ApiError) || err.status >= 500 || err.status === 408 || err.status === 429;
+      if (transient && autoRetry.current < 1) {
+        autoRetry.current += 1;
+        window.setTimeout(() => void loadRef.current?.(), 700);
+      }
     } finally {
       setLoading(false);
     }
   }, [t, toast]);
+
+  useEffect(() => {
+    loadRef.current = load;
+  }, [load]);
 
   const loadUsers = useCallback(
     async (query: string) => {
@@ -346,6 +364,17 @@ export function AdminPanel({ me, onSettingsSaved }: { me: User; onSettingsSaved?
           </button>
         ))}
       </div>
+
+      {loadError && !overview ? (
+        <div className="card">
+          <p className="muted">{loadError}</p>
+          <div className="card-actions">
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void load()}>
+              {t('common.retry')}
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {tab === 'overview' && overview ? (
         <>
