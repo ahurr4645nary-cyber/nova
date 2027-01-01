@@ -361,6 +361,101 @@ var init_db = __esm({
       CREATE INDEX IF NOT EXISTS usage_events_user_idx ON usage_events(user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS usage_events_provider_idx ON usage_events(provider_id, created_at DESC);
     `);
+      },
+      /**
+       * Core platform upgrade: automatic protocol detection state, per-model pricing
+       * for cost intelligence, model access-control groups/assignments, local AI
+       * invitation lifecycle, evaluation lab runs and fallback audit trails.
+       * Strictly additive: existing rows and defaults stay valid.
+       */
+      (d) => {
+        d.exec(`
+      ALTER TABLE ai_providers ADD COLUMN protocol_auto INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE ai_providers ADD COLUMN detected_kind TEXT;
+      ALTER TABLE ai_providers ADD COLUMN detected_at TEXT;
+
+      ALTER TABLE ai_models ADD COLUMN input_price_per_million REAL;
+      ALTER TABLE ai_models ADD COLUMN output_price_per_million REAL;
+
+      ALTER TABLE local_ai_access ADD COLUMN expires_at TEXT;
+      ALTER TABLE local_ai_access ADD COLUMN invitation_token TEXT;
+
+      ALTER TABLE usage_events ADD COLUMN token_source TEXT NOT NULL DEFAULT 'estimated';
+      ALTER TABLE usage_events ADD COLUMN cost_micros INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE usage_events ADD COLUMN cost_source TEXT NOT NULL DEFAULT 'unavailable';
+      ALTER TABLE usage_events ADD COLUMN request_id TEXT;
+
+      CREATE TABLE IF NOT EXISTS model_groups (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        description TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        fixed_model_id TEXT REFERENCES ai_models(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS model_group_members (
+        group_id TEXT NOT NULL REFERENCES model_groups(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (group_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS model_group_members_user_idx ON model_group_members(user_id);
+
+      CREATE TABLE IF NOT EXISTS model_group_models (
+        group_id TEXT NOT NULL REFERENCES model_groups(id) ON DELETE CASCADE,
+        model_id TEXT NOT NULL REFERENCES ai_models(id) ON DELETE CASCADE,
+        effect TEXT NOT NULL DEFAULT 'allow' CHECK (effect IN ('allow','deny')),
+        expires_at TEXT,
+        PRIMARY KEY (group_id, model_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS user_model_access (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        mode TEXT NOT NULL DEFAULT 'inherit' CHECK (mode IN ('inherit','fixed','approved','individual')),
+        fixed_model_id TEXT REFERENCES ai_models(id) ON DELETE SET NULL,
+        default_model_id TEXT REFERENCES ai_models(id) ON DELETE SET NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        expires_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS user_model_permissions (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        model_id TEXT NOT NULL REFERENCES ai_models(id) ON DELETE CASCADE,
+        effect TEXT NOT NULL CHECK (effect IN ('allow','deny')),
+        expires_at TEXT,
+        note TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, model_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS eval_runs (
+        id TEXT PRIMARY KEY,
+        created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        prompt TEXT NOT NULL,
+        max_tokens INTEGER NOT NULL DEFAULT 256,
+        status TEXT NOT NULL DEFAULT 'complete',
+        results TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS fallback_events (
+        id TEXT PRIMARY KEY,
+        user_id TEXT,
+        conversation_id TEXT,
+        primary_model_id TEXT,
+        used_model_id TEXT,
+        reason TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS fallback_events_created_idx ON fallback_events(created_at DESC);
+
+      CREATE INDEX IF NOT EXISTS usage_events_model_idx ON usage_events(model_id, created_at DESC);
+    `);
       }
     ];
     DEFAULT_SETTINGS = {
@@ -634,8 +729,8 @@ init_auth();
 import express from "express";
 import helmet from "helmet";
 import compression from "compression";
-import fs5 from "node:fs";
-import path5 from "node:path";
+import fs6 from "node:fs";
+import path6 from "node:path";
 
 // server/util.ts
 var ApiError = class extends Error {
@@ -1178,12 +1273,118 @@ init_crypto();
 // server/aiState.ts
 init_db();
 init_crypto();
+
+// server/access.ts
+init_db();
+function active(expiresAt, now) {
+  return !expiresAt || expiresAt > now;
+}
+function isAdminCaller(caller) {
+  return Boolean(caller && (caller.role === "owner" || caller.role === "admin"));
+}
+function loadAccessContext(caller, now = (/* @__PURE__ */ new Date()).toISOString()) {
+  const empty = {
+    admin: false,
+    unrestricted: true,
+    userId: caller?.id ?? null,
+    mode: "inherit",
+    fixedModelId: null,
+    defaultModelId: null,
+    groupIds: [],
+    groupAllows: /* @__PURE__ */ new Set(),
+    groupDenies: /* @__PURE__ */ new Set(),
+    individualAllows: /* @__PURE__ */ new Set(),
+    individualDenies: /* @__PURE__ */ new Set()
+  };
+  if (!caller) return empty;
+  if (isAdminCaller(caller)) return { ...empty, admin: true, unrestricted: true };
+  const account = db.prepare("SELECT * FROM user_model_access WHERE user_id = ?").get(caller.id);
+  const accountActive = Boolean(account && account.enabled === 1 && active(account.expires_at, now));
+  const groups = db.prepare(
+    `SELECT gm.group_id, g.fixed_model_id
+       FROM model_group_members gm JOIN model_groups g ON g.id = gm.group_id
+       WHERE gm.user_id = ? AND g.enabled = 1`
+  ).all(caller.id);
+  const activeGroupRows = db.prepare("SELECT group_id, expires_at FROM model_group_members WHERE user_id = ?").all(caller.id);
+  const activeGroups = new Set(
+    activeGroupRows.filter((row) => active(row.expires_at, now)).map((row) => row.group_id)
+  );
+  const memberGroups = groups.filter((row) => activeGroups.has(row.group_id));
+  const groupAllows = /* @__PURE__ */ new Set();
+  const groupDenies = /* @__PURE__ */ new Set();
+  for (const group of memberGroups) {
+    if (group.fixed_model_id) groupAllows.add(group.fixed_model_id);
+    const perms = db.prepare("SELECT model_id, effect, expires_at FROM model_group_models WHERE group_id = ?").all(group.group_id);
+    for (const perm of perms) {
+      if (!active(perm.expires_at, now)) continue;
+      if (perm.effect === "allow") groupAllows.add(perm.model_id);
+      else groupDenies.add(perm.model_id);
+    }
+  }
+  const individualAllows = /* @__PURE__ */ new Set();
+  const individualDenies = /* @__PURE__ */ new Set();
+  const personal = db.prepare("SELECT model_id, effect, expires_at FROM user_model_permissions WHERE user_id = ?").all(caller.id);
+  for (const perm of personal) {
+    if (!active(perm.expires_at, now)) continue;
+    if (perm.effect === "allow") individualAllows.add(perm.model_id);
+    else individualDenies.add(perm.model_id);
+  }
+  return {
+    admin: false,
+    unrestricted: false,
+    userId: caller.id,
+    mode: accountActive ? account.mode : "inherit",
+    fixedModelId: accountActive ? account.fixed_model_id : null,
+    defaultModelId: accountActive ? account.default_model_id : null,
+    groupIds: [...activeGroups],
+    groupAllows,
+    groupDenies,
+    individualAllows,
+    individualDenies
+  };
+}
+function decideModelAccess(ctx, modelRowId) {
+  if (ctx.admin || ctx.unrestricted) return { allowed: true, reason: "unrestricted" };
+  if (ctx.individualDenies.has(modelRowId)) return { allowed: false, reason: "individual_deny" };
+  if (ctx.individualAllows.has(modelRowId)) return { allowed: true, reason: "individual_allow" };
+  if (ctx.mode === "fixed") {
+    return ctx.fixedModelId === modelRowId ? { allowed: true, reason: "account_fixed" } : { allowed: false, reason: "fixed_model_only" };
+  }
+  if (ctx.mode === "individual") return { allowed: false, reason: "individual_mode_not_granted" };
+  if (ctx.mode === "approved") {
+    if (ctx.groupAllows.has(modelRowId) && !ctx.groupDenies.has(modelRowId)) {
+      return { allowed: true, reason: "group_approved" };
+    }
+    return { allowed: false, reason: "not_approved" };
+  }
+  if (ctx.groupIds.length === 0) return { allowed: true, reason: "unrestricted" };
+  if (ctx.groupDenies.has(modelRowId)) return { allowed: false, reason: "group_deny" };
+  if (ctx.groupAllows.has(modelRowId)) return { allowed: true, reason: "group_allow" };
+  return { allowed: false, reason: "not_in_group_models" };
+}
+function preferredModelForUser(ctx) {
+  if (ctx.fixedModelId) return ctx.fixedModelId;
+  return ctx.defaultModelId;
+}
+function localGrantStatus(caller) {
+  if (!caller) return "none";
+  if (isAdminCaller(caller)) return "granted";
+  const row = db.prepare("SELECT status, expires_at FROM local_ai_access WHERE user_id = ?").get(caller.id);
+  if (!row) return "none";
+  if (row.expires_at && row.expires_at <= (/* @__PURE__ */ new Date()).toISOString()) return "none";
+  if (row.status === "granted") return "granted";
+  if (row.status === "invited") return "invited";
+  return "none";
+}
+
+// server/aiState.ts
 function isAdminRole(role) {
   return role === "owner" || role === "admin";
 }
 function hasLocalGrant(userId) {
-  const row = db.prepare("SELECT 1 AS ok FROM local_ai_access WHERE user_id = ? AND status = 'granted'").get(userId);
-  return Boolean(row);
+  const row = db.prepare("SELECT expires_at FROM local_ai_access WHERE user_id = ? AND status = 'granted'").get(userId);
+  if (!row) return false;
+  return !row.expires_at || row.expires_at > (/* @__PURE__ */ new Date()).toISOString();
 }
 function readCatalog() {
   return db.prepare(
@@ -1196,14 +1397,18 @@ function readCatalog() {
        ORDER BY m.is_default DESC, p.name ASC, m.display_name ASC`
   ).all();
 }
-function evaluateRow(row, caller, granted = false) {
+function evaluateRow(row, caller, granted = false, accessCtx) {
   const providerEnabled = row.provider_enabled === 1;
   const modelEnabled = row.model_enabled === 1;
   const hasKey = Boolean(row.api_key_enc);
-  const keyUsable = hasKey ? decryptSecret(row.api_key_enc) !== null : false;
+  const keyUsable = row.provider_scope === "local" ? true : hasKey ? decryptSecret(row.api_key_enc) !== null : false;
   let accessGranted = true;
   if (row.provider_audience === "admins") accessGranted = Boolean(caller && isAdminRole(caller.role));
   else if (row.provider_audience === "invited") accessGranted = Boolean(caller && (isAdminRole(caller.role) || granted));
+  if (caller && !isAdminRole(caller.role)) {
+    const ctx = accessCtx ?? loadAccessContext(caller);
+    if (!decideModelAccess(ctx, row.id).allowed) accessGranted = false;
+  }
   let blockedBy = null;
   if (!providerEnabled) blockedBy = "provider_disabled";
   else if (!modelEnabled) blockedBy = "model_disabled";
@@ -1232,7 +1437,8 @@ function evaluateRow(row, caller, granted = false) {
 }
 function catalogFor(caller) {
   const granted = caller ? hasLocalGrant(caller.id) : false;
-  return readCatalog().map((row) => evaluateRow(row, caller, granted));
+  const ctx = loadAccessContext(caller);
+  return readCatalog().map((row) => evaluateRow(row, caller, granted, ctx));
 }
 function countsFor(catalog, providers) {
   const providerIds = new Set(catalog.map((model) => model.providerId));
@@ -1313,20 +1519,23 @@ function publicModels(caller) {
 }
 function resolveCatalogModel(ref, caller) {
   const granted = hasLocalGrant(caller.id);
+  const ctx = loadAccessContext(caller);
   const rows = readCatalog();
   let raw;
   if (ref) {
     raw = rows.find((row) => row.id === ref) ?? rows.find((row) => row.model_id === ref);
   }
   if (!raw) {
-    const state = availability(caller);
-    const preferred = state.models.find((model) => model.isDefault) ?? state.models[0];
+    const state2 = availability(caller);
+    const preferredId = preferredModelForUser(ctx);
+    const preferred = (preferredId ? state2.models.find((model) => model.id === preferredId) : void 0) ?? state2.models.find((model) => model.isDefault) ?? state2.models[0];
     if (preferred) {
       raw = rows.find((row) => row.id === preferred.id);
     }
   }
   if (!raw) return { model: null, state: availability(caller) };
-  return { model: evaluateRow(raw, caller, granted), state: availability(caller) };
+  const state = availability(caller);
+  return { model: evaluateRow(raw, caller, granted, ctx), state };
 }
 
 // server/context.ts
@@ -1378,7 +1587,22 @@ function resolveModel(ref, caller) {
   const provider = db.prepare("SELECT base_url, api_key_enc, name FROM ai_providers WHERE id = ?").get(model.providerId);
   if (!provider) throw httpError("The selected provider no longer exists.", 409, "provider_not_found");
   const apiKey = decryptSecret(provider.api_key_enc);
-  if (!apiKey) throw httpError(BLOCK_CODES.missing_key.message, 409, "missing_api_key");
+  if (!apiKey && model.providerScope !== "local") throw httpError(BLOCK_CODES.missing_key.message, 409, "missing_api_key");
+  if (model.providerScope === "local") {
+    return {
+      modelRowId: model.id,
+      modelId: model.modelId,
+      displayName: model.displayName,
+      providerId: model.providerId,
+      providerName: model.providerName,
+      providerKind: "openai_compatible",
+      providerScope: "local",
+      contextWindow: model.contextWindow,
+      maxOutput: model.maxOutput,
+      ref: model.id,
+      provider: { kind: "openai_compatible", baseUrl: model.providerBaseUrl, apiKey: apiKey ?? "", name: model.providerName, viaAgent: true }
+    };
+  }
   return {
     modelRowId: model.id,
     modelId: model.modelId,
@@ -1389,7 +1613,8 @@ function resolveModel(ref, caller) {
     contextWindow: model.contextWindow,
     maxOutput: model.maxOutput,
     ref: model.id,
-    provider: { kind: model.providerKind, baseUrl: model.providerBaseUrl, apiKey, name: model.providerName }
+    providerScope: model.providerScope,
+    provider: { kind: model.providerKind, baseUrl: model.providerBaseUrl, apiKey: apiKey ?? "", name: model.providerName, viaAgent: false }
   };
 }
 var MAX_PROJECT_CONTEXT_CHARS = 24e3;
@@ -1406,11 +1631,11 @@ The linked project "${project.name}" has no files yet. Create the files the user
   const manifest = files.map((f) => `- ${f.path} (${f.size} bytes)`).join("\n");
   const lowerPrompt = userPrompt.toLowerCase();
   const prioritized = [...files].sort((a, b) => {
-    const score = (path6) => {
+    const score = (path7) => {
       let value = 0;
-      if (path6 === project.preview_path) value += 3;
-      if (lowerPrompt.includes(path6.toLowerCase())) value += 5;
-      if (path6.split("/").length === 1) value += 1;
+      if (path7 === project.preview_path) value += 3;
+      if (lowerPrompt.includes(path7.toLowerCase())) value += 5;
+      if (path7.split("/").length === 1) value += 1;
       return value;
     };
     return score(b.path) - score(a.path);
@@ -1460,6 +1685,109 @@ function buildPrompt(conversationId, model, userPrompt) {
   }
   selected.reverse();
   return [system, ...selected];
+}
+
+// server/localAgent.ts
+init_db();
+import crypto4 from "node:crypto";
+var pending = /* @__PURE__ */ new Map();
+var waiting = /* @__PURE__ */ new Map();
+var lastSeenAt = 0;
+var AGENT_TOKEN_KEY = "local_agent_token_hash";
+var AGENT_SEEN_KEY = "local_agent_last_seen";
+function hashAgentToken(token) {
+  return crypto4.createHash("sha256").update(token).digest("hex");
+}
+function createAgentToken() {
+  const token = `nvl_${crypto4.randomBytes(32).toString("base64url")}`;
+  setSetting(AGENT_TOKEN_KEY, hashAgentToken(token));
+  return token;
+}
+function revokeAgentToken() {
+  setSetting(AGENT_TOKEN_KEY, "");
+  failAllPending(new Error("Local agent credentials were revoked"));
+}
+function agentTokenConfigured() {
+  return Boolean(getSetting(AGENT_TOKEN_KEY, ""));
+}
+function verifyAgentToken(token) {
+  const stored = getSetting(AGENT_TOKEN_KEY, "");
+  if (!stored || !token) return false;
+  const given = hashAgentToken(token);
+  return given.length === stored.length && crypto4.timingSafeEqual(Buffer.from(given), Buffer.from(stored));
+}
+function touchAgent() {
+  lastSeenAt = Date.now();
+  try {
+    setSetting(AGENT_SEEN_KEY, new Date(lastSeenAt).toISOString());
+  } catch {
+  }
+}
+function agentOnline() {
+  return lastSeenAt > 0 && Date.now() - lastSeenAt < 2500;
+}
+function agentStatus() {
+  return {
+    configured: agentTokenConfigured(),
+    online: agentOnline(),
+    lastSeenAt: getSetting(AGENT_SEEN_KEY, "") || null,
+    pendingJobs: pending.size
+  };
+}
+function nextJobForAgent() {
+  const [job] = [...pending.values()];
+  return job ?? null;
+}
+function completeJob(id, ok, result, error) {
+  const job = pending.get(id);
+  if (!job) return false;
+  pending.delete(id);
+  const waiter = waiting.get(id);
+  if (!waiter) return true;
+  waiting.delete(id);
+  clearTimeout(waiter.timer);
+  if (ok) waiter.resolve(result);
+  else waiter.reject(new Error(error || "Local agent request failed"));
+  return true;
+}
+function failAllPending(err) {
+  pending.clear();
+  for (const [id, waiter] of waiting) {
+    clearTimeout(waiter.timer);
+    waiting.delete(id);
+    waiter.reject(err);
+  }
+}
+function agentRequest(kind, payload, timeoutMs = 6e4) {
+  if (!agentTokenConfigured()) {
+    return Promise.reject(new Error("Local AI agent is not configured. Generate an agent token in Administration \u2192 Local AI Access."));
+  }
+  if (!agentOnline()) {
+    return Promise.reject(new Error("Local AI agent is offline. Start the NOVA local agent on the administrator computer."));
+  }
+  const id = `job_${crypto4.randomUUID()}`;
+  const job = { id, kind, payload, createdAt: Date.now() };
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      waiting.delete(id);
+      reject(new Error("Local AI agent timed out. The administrator computer may be offline or busy."));
+    }, timeoutMs);
+    timer.unref?.();
+    waiting.set(id, {
+      ...job,
+      resolve,
+      reject,
+      timer
+    });
+    pending.set(id, job);
+  });
+}
+function consumeAgentJob(id) {
+  const job = pending.get(id);
+  if (!job) return null;
+  pending.delete(id);
+  return job;
 }
 
 // server/ai.ts
@@ -1520,6 +1848,29 @@ function trimBaseUrl(baseUrl3, fallback) {
   return value.replace(/\/+$/, "");
 }
 async function* streamCompletion(provider, options) {
+  if (provider.viaAgent) {
+    let result;
+    try {
+      result = await agentRequest("chat", {
+        path: "/v1/chat/completions",
+        body: {
+          model: options.model,
+          messages: options.messages,
+          stream: false,
+          max_tokens: options.maxOutput,
+          temperature: options.temperature ?? 0.4
+        }
+      });
+    } catch (err) {
+      throw new ProviderError(err instanceof Error ? err.message : "Local AI agent request failed", 503);
+    }
+    const parsed = result;
+    if (typeof parsed?.error === "string") throw new ProviderError(parsed.error, 502);
+    if (parsed?.error?.message) throw new ProviderError(parsed.error.message, 502);
+    const text = parsed?.choices?.[0]?.message?.content ?? parsed?.choices?.[0]?.text ?? "";
+    if (text) yield text;
+    return;
+  }
   switch (provider.kind) {
     case "openai":
     case "openai_compatible": {
@@ -1620,6 +1971,17 @@ async function* streamCompletion(provider, options) {
   }
 }
 async function listProviderModels(provider) {
+  if (provider.viaAgent) {
+    let result;
+    try {
+      result = await agentRequest("models", { path: "/v1/models" });
+    } catch (err) {
+      throw new ProviderError(err instanceof Error ? err.message : "Local AI agent request failed", 503);
+    }
+    const parsed2 = result;
+    const list = Array.isArray(parsed2?.data) ? parsed2.data.map((m) => m.id) : Array.isArray(parsed2?.models) ? parsed2.models.map((m) => m.name) : [];
+    return list.filter((id) => Boolean(id)).sort();
+  }
   if (provider.kind === "openai" || provider.kind === "openai_compatible") {
     const base2 = trimBaseUrl(provider.baseUrl, "https://api.openai.com/v1");
     const response2 = await fetch(`${base2}/models`, { headers: { Authorization: `Bearer ${provider.apiKey}` } });
@@ -1922,26 +2284,26 @@ function listProjectFiles(projectId) {
   const rows = db.prepare("SELECT id, path, size, updated_at FROM project_files WHERE project_id = ? ORDER BY path ASC").all(projectId);
   return rows.map((row) => ({ id: row.id, path: row.path, size: row.size, updatedAt: row.updated_at }));
 }
-function getProjectFile(projectId, path6) {
-  return db.prepare("SELECT * FROM project_files WHERE project_id = ? AND path = ?").get(projectId, sanitizeRelPath(path6));
+function getProjectFile(projectId, path7) {
+  return db.prepare("SELECT * FROM project_files WHERE project_id = ? AND path = ?").get(projectId, sanitizeRelPath(path7));
 }
 function upsertProjectFile(projectId, rawPath, content) {
-  const path6 = sanitizeRelPath(rawPath);
+  const path7 = sanitizeRelPath(rawPath);
   const size = Buffer.byteLength(content);
-  if (size > LIMITS.maxProjectFileBytes) fail(413, `File ${path6} exceeds the ${LIMITS.maxProjectFileBytes} byte limit`, "file_too_large");
+  if (size > LIMITS.maxProjectFileBytes) fail(413, `File ${path7} exceeds the ${LIMITS.maxProjectFileBytes} byte limit`, "file_too_large");
   const now = nowIso();
   db.prepare(
     `INSERT INTO project_files (id, project_id, path, content, is_binary, size, updated_at)
      VALUES (?, ?, ?, ?, 0, ?, ?)
      ON CONFLICT(project_id, path) DO UPDATE SET content = excluded.content, size = excluded.size, updated_at = excluded.updated_at`
-  ).run(newId("pfl"), projectId, path6, content, size, now);
+  ).run(newId("pfl"), projectId, path7, content, size, now);
   db.prepare("UPDATE projects SET updated_at = ? WHERE id = ?").run(now, projectId);
-  return { path: path6, size };
+  return { path: path7, size };
 }
 function deleteProjectFile(projectId, rawPath) {
-  const path6 = sanitizeRelPath(rawPath);
-  const result = db.prepare("DELETE FROM project_files WHERE project_id = ? AND path = ?").run(projectId, path6);
-  if (result.changes === 0) fail(404, `File not found: ${path6}`, "file_not_found");
+  const path7 = sanitizeRelPath(rawPath);
+  const result = db.prepare("DELETE FROM project_files WHERE project_id = ? AND path = ?").run(projectId, path7);
+  if (result.changes === 0) fail(404, `File not found: ${path7}`, "file_not_found");
   db.prepare("UPDATE projects SET updated_at = ? WHERE id = ?").run(nowIso(), projectId);
 }
 function extractFileBlocks(text) {
@@ -1952,9 +2314,9 @@ function extractFileBlocks(text) {
     const rawPath = match[1].replace(/^["']|["']$/g, "");
     const content = match[2];
     try {
-      const path6 = sanitizeRelPath(rawPath);
+      const path7 = sanitizeRelPath(rawPath);
       if (Buffer.byteLength(content) > LIMITS.maxProjectFileBytes) continue;
-      blocks.push({ path: path6, content });
+      blocks.push({ path: path7, content });
     } catch {
     }
   }
@@ -2221,29 +2583,88 @@ data: ${JSON.stringify(data)}
     let assistantText = "";
     let failed = false;
     let failureMessage = "";
+    let failureReason = "";
+    let activeModel = model;
+    let routing = null;
     try {
-      const messages = buildPrompt(verified.id, model, promptText);
-      for await (const chunk of streamCompletion(model.provider, {
-        model: model.modelId,
-        messages,
-        maxOutput: model.maxOutput,
-        temperature: Number(getSetting("temperature", "0.7")) || 0.7,
-        signal: controller.signal
-      })) {
-        assistantText += chunk;
-        sendEvent("delta", { text: chunk });
+      const raw = getSetting("fallback_config", "");
+      if (raw) {
+        const parsedConfig = JSON.parse(raw);
+        if (parsedConfig?.enabled) routing = parsedConfig;
       }
-    } catch (err) {
-      if (controller.signal.aborted && clientGone) {
-      } else {
-        failed = true;
+    } catch {
+      routing = null;
+    }
+    const triggers = routing?.triggers ?? {};
+    const tryModels = [model];
+    if (routing) {
+      const fallbackRefs = (routing.fallbacks ?? []).slice().sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100)).map((entry) => entry.modelRowId).filter((ref) => Boolean(ref) && ref !== model.modelRowId);
+      for (const ref of fallbackRefs) {
+        if (tryModels.length >= 4) break;
+        try {
+          tryModels.push(resolveModel(ref, user));
+        } catch {
+        }
+      }
+    }
+    const temperature = Number(getSetting("temperature", "0.7")) || 0.7;
+    for (let index = 0; index < tryModels.length; index += 1) {
+      const candidate = tryModels[index];
+      activeModel = candidate;
+      assistantText = "";
+      const messages = buildPrompt(verified.id, candidate, promptText);
+      try {
+        for await (const chunk of streamCompletion(candidate.provider, {
+          model: candidate.modelId,
+          messages,
+          maxOutput: candidate.maxOutput,
+          temperature,
+          signal: controller.signal
+        })) {
+          assistantText += chunk;
+          sendEvent("delta", { text: chunk });
+        }
+        failed = false;
+        failureMessage = "";
+        if (index > 0) {
+          try {
+            db.prepare(
+              "INSERT INTO fallback_events (id, user_id, conversation_id, primary_model_id, used_model_id, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+            ).run(newId("fev"), user.id, verified.id, model.modelRowId, candidate.modelRowId, failureReason, nowIso());
+          } catch (logErr) {
+            logError("chat.fallback_log", logErr instanceof Error ? logErr.message : String(logErr), null, user.id);
+          }
+        }
+        break;
+      } catch (err) {
+        if (controller.signal.aborted && clientGone) {
+          break;
+        }
         failureMessage = err instanceof ProviderError ? err.message : err instanceof Error ? err.message : "The AI provider request failed.";
-        logError("chat.provider", failureMessage, { provider: model.providerName, model: model.modelId }, user.id);
+        const status = err instanceof ProviderError ? err.status : void 0;
+        failureReason = status === 429 ? "rate_limited" : status === 404 || status === 400 ? "model_unavailable" : /timeout|timed out|aborted/i.test(failureMessage) ? "timeout" : "provider_failure";
+        const triggerName = failureReason === "rate_limited" ? "rateLimited" : failureReason === "timeout" ? "timeout" : failureReason === "model_unavailable" ? "modelUnavailable" : "providerFailure";
+        const allowed = triggers[triggerName] !== false;
+        const hasNext = index + 1 < tryModels.length;
+        if (!allowed || !hasNext) {
+          failed = true;
+          logError("chat.provider", failureMessage, { provider: candidate.providerName, model: candidate.modelId }, user.id);
+          break;
+        }
       }
     }
     const finalText = assistantText.trim();
     const finishedAt = nowIso();
     let assistantMessageId = null;
+    const tokensIn = estimateTokens(promptText);
+    const tokensOut = estimateTokens(assistantText);
+    const pricing = db.prepare("SELECT input_price_per_million, output_price_per_million FROM ai_models WHERE id = ?").get(activeModel.modelRowId);
+    let costMicros = 0;
+    let costSource = "unavailable";
+    if (pricing && (pricing.input_price_per_million != null || pricing.output_price_per_million != null)) {
+      costMicros = Math.round(Number(pricing.input_price_per_million ?? 0) * tokensIn + Number(pricing.output_price_per_million ?? 0) * tokensOut);
+      costSource = "estimated";
+    }
     try {
       const finish = db.transaction(() => {
         if (finalText) {
@@ -2255,11 +2676,11 @@ data: ${JSON.stringify(data)}
             assistantMessageId,
             verified.id,
             assistantText,
-            model.modelRowId,
-            model.providerId,
+            activeModel.modelRowId,
+            activeModel.providerId,
             failed ? "error" : "complete",
             failed ? failureMessage : null,
-            estimateTokens(assistantText),
+            tokensOut,
             finishedAt
           );
         }
@@ -2270,18 +2691,24 @@ data: ${JSON.stringify(data)}
           user.id
         );
         db.prepare(
-          `INSERT INTO usage_events (id, user_id, provider_id, model_ref, conversation_id, kind, tokens_in, tokens_out, ok, error, created_at)
-           VALUES (?, ?, ?, ?, ?, 'chat', ?, ?, ?, ?, ?)`
+          `INSERT INTO usage_events (id, user_id, provider_id, model_ref, model_id, engine, conversation_id, kind, tokens_in, tokens_out, ok, error,
+                                    token_source, cost_micros, cost_source, request_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'chat', ?, ?, ?, ?, 'estimated', ?, ?, ?, ?)`
         ).run(
           newId("use"),
           user.id,
-          model.providerId,
-          model.modelRowId,
+          activeModel.providerId,
+          activeModel.modelRowId,
+          activeModel.modelId,
+          activeModel.providerScope === "local" ? "local" : "cloud",
           verified.id,
-          estimateTokens(promptText),
-          estimateTokens(assistantText),
+          tokensIn,
+          tokensOut,
           failed ? 0 : 1,
           failed ? failureMessage : null,
+          costMicros,
+          costSource,
+          body.clientRequestId ?? null,
           finishedAt
         );
       });
@@ -2337,7 +2764,7 @@ init_db();
 init_auth();
 import { Router as Router3 } from "express";
 import { z as z3 } from "zod";
-import crypto4 from "node:crypto";
+import crypto5 from "node:crypto";
 import fs3 from "node:fs";
 import path3 from "node:path";
 init_env();
@@ -2476,7 +2903,7 @@ projectsRouter.delete(
 var previewRouter = Router3();
 var PREVIEW_TOKEN_TTL_MS = 60 * 60 * 1e3;
 function previewSignature(payload) {
-  return crypto4.createHmac("sha256", SECRET_KEY).update(payload).digest("base64url");
+  return crypto5.createHmac("sha256", SECRET_KEY).update(payload).digest("base64url");
 }
 function createPreviewToken(projectId, userId) {
   const body = Buffer.from(
@@ -2490,7 +2917,7 @@ function verifyPreviewToken(token) {
   const expected = previewSignature(body);
   const given = Buffer.from(signature);
   const wanted = Buffer.from(expected);
-  if (given.length !== wanted.length || !crypto4.timingSafeEqual(given, wanted)) return null;
+  if (given.length !== wanted.length || !crypto5.timingSafeEqual(given, wanted)) return null;
   try {
     const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
     if (typeof parsed.p !== "string" || typeof parsed.u !== "string" || typeof parsed.e !== "number") return null;
@@ -2985,6 +3412,7 @@ adminRouter.get(
 // server/routes/github.ts
 init_db();
 init_auth();
+import crypto6 from "node:crypto";
 import { Router as Router5 } from "express";
 import { z as z5 } from "zod";
 init_crypto();
@@ -3005,8 +3433,8 @@ function baseUrl2(req) {
 function connectionFor(userId) {
   return db.prepare("SELECT * FROM github_connections WHERE user_id = ?").get(userId);
 }
-async function githubFetch(token, path6, init) {
-  const response = await fetch(`${API}${path6}`, {
+async function githubFetch(token, path7, init) {
+  const response = await fetch(`${API}${path7}`, {
     ...init,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -3139,8 +3567,8 @@ githubRouter.get(
     if (!token) fail(400, "The stored GitHub token cannot be decrypted. Reconnect your account.", "github_token_invalid");
     const page = clamp(Number(req.query.page ?? 1), 1, 50);
     const search = typeof req.query.q === "string" ? req.query.q.trim() : "";
-    const path6 = search ? `/search/repositories?q=${encodeURIComponent(`${search} user:${connection.login}`)}&per_page=30&page=${page}` : `/user/repos?per_page=30&page=${page}&sort=updated&affiliation=owner,collaborator,organization_member`;
-    const response = await githubFetch(token, path6);
+    const path7 = search ? `/search/repositories?q=${encodeURIComponent(`${search} user:${connection.login}`)}&per_page=30&page=${page}` : `/user/repos?per_page=30&page=${page}&sort=updated&affiliation=owner,collaborator,organization_member`;
+    const response = await githubFetch(token, path7);
     const payload = await response.json();
     const items = Array.isArray(payload) ? payload : payload.items ?? [];
     res.json({
@@ -3287,6 +3715,224 @@ githubRouter.get(
     res.json({ job });
   })
 );
+function gitBlobSha(content) {
+  const buffer = Buffer.from(content, "utf8");
+  return crypto6.createHash("sha1").update(`blob ${buffer.length}\0`).update(buffer).digest("hex");
+}
+function publishableFiles(projectId, ownerId) {
+  const project = db.prepare("SELECT id FROM projects WHERE id = ? AND owner_id = ?").get(projectId, ownerId);
+  if (!project) fail(404, "Project not found", "project_not_found");
+  return db.prepare("SELECT path, content, size, is_binary FROM project_files WHERE project_id = ? AND is_binary = 0 ORDER BY path ASC LIMIT 5000").all(projectId);
+}
+async function remoteBranchHead(token, owner, repo, branch) {
+  const refResponse = await fetch(`${API}/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "nova-ai-studio"
+    }
+  });
+  if (refResponse.status === 404) return null;
+  if (refResponse.status === 401) fail(401, "GitHub rejected the stored token. Reconnect your GitHub account.", "github_token_invalid");
+  if (refResponse.status === 403 || refResponse.status === 429) fail(429, "GitHub denied access or rate limit reached.", "github_rate_limited");
+  if (!refResponse.ok) fail(502, `GitHub request failed (${refResponse.status})`, "github_error");
+  const ref = await refResponse.json();
+  const sha = ref.object?.sha;
+  if (!sha) return null;
+  const commitResponse = await githubFetch(token, `/repos/${owner}/${repo}/git/commits/${sha}`);
+  const commit = await commitResponse.json();
+  return { sha, treeSha: commit.tree?.sha ?? null };
+}
+async function buildPublishPlan(token, owner, repo, branch, files) {
+  let targetBranch = branch;
+  let repoInfo = null;
+  try {
+    const repoResponse = await githubFetch(token, `/repos/${owner}/${repo}`);
+    repoInfo = await repoResponse.json();
+  } catch (err) {
+    const status = err.status;
+    if (status !== 404) throw err;
+  }
+  if (!targetBranch) targetBranch = repoInfo?.default_branch || "main";
+  const remotePaths = /* @__PURE__ */ new Map();
+  const head = repoInfo ? await remoteBranchHead(token, owner, repo, targetBranch) : null;
+  if (head?.treeSha) {
+    const treeResponse = await githubFetch(token, `/repos/${owner}/${repo}/git/trees/${head.treeSha}?recursive=1`);
+    const tree = await treeResponse.json();
+    for (const entry of tree.tree) {
+      if (entry.type === "blob" && entry.mode !== "120000") remotePaths.set(entry.path, { sha: entry.sha });
+    }
+  }
+  const added = [];
+  const modified = [];
+  const unchanged = [];
+  const localPaths = /* @__PURE__ */ new Set();
+  for (const file of files) {
+    localPaths.add(file.path);
+    const localSha = gitBlobSha(file.content);
+    const remote = remotePaths.get(file.path);
+    if (!remote) added.push({ path: file.path, size: file.size });
+    else if (remote.sha !== localSha) modified.push({ path: file.path, size: file.size });
+    else unchanged.push(file.path);
+  }
+  const deleted = [...remotePaths.keys()].filter((p) => !localPaths.has(p)).map((p) => ({ path: p }));
+  return { branch: targetBranch, repoExists: Boolean(repoInfo), head, added, modified, deleted, unchanged, canPush: repoInfo?.permissions?.push !== false };
+}
+githubRouter.get(
+  "/github/repos/:owner/:repo/branches",
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const connection = connectionFor(req.user.id);
+    if (!connection) fail(400, "Connect your GitHub account first", "github_not_connected");
+    const token = decryptSecret(connection.access_token_enc);
+    if (!token) fail(400, "The stored GitHub token cannot be decrypted. Reconnect your account.", "github_token_invalid");
+    const response = await githubFetch(token, `/repos/${req.params.owner}/${req.params.repo}/branches?per_page=100`);
+    const branches = await response.json();
+    res.json({ branches: branches.map((b) => ({ name: b.name, protected: Boolean(b.protected) })) });
+  })
+);
+githubRouter.post(
+  "/github/publish/preview",
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const connection = connectionFor(req.user.id);
+    if (!connection) fail(400, "Connect your GitHub account first", "github_not_connected");
+    const token = decryptSecret(connection.access_token_enc);
+    if (!token) fail(400, "The stored GitHub token cannot be decrypted. Reconnect your account.", "github_token_invalid");
+    const schema = z5.object({
+      projectId: z5.string().min(1).max(64),
+      owner: z5.string().min(1).max(120),
+      repo: z5.string().min(1).max(200),
+      branch: z5.string().min(1).max(200).optional()
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Project, repository owner and name are required", "invalid_input");
+    const files = publishableFiles(parsed.data.projectId, req.user.id);
+    if (files.length === 0) fail(400, "The project has no text files to publish", "empty_project");
+    const plan = await buildPublishPlan(token, parsed.data.owner, parsed.data.repo, parsed.data.branch ?? null, files);
+    res.json({ ...plan, total: files.length });
+  })
+);
+githubRouter.post(
+  "/github/publish",
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const connection = connectionFor(req.user.id);
+    if (!connection) fail(400, "Connect your GitHub account first", "github_not_connected");
+    const token = decryptSecret(connection.access_token_enc);
+    if (!token) fail(400, "The stored GitHub token cannot be decrypted. Reconnect your account.", "github_token_invalid");
+    const schema = z5.object({
+      projectId: z5.string().min(1).max(64),
+      owner: z5.string().min(1).max(120),
+      repo: z5.string().min(1).max(200),
+      branch: z5.string().min(1).max(200).optional(),
+      message: z5.string().min(1).max(300).optional(),
+      confirm: z5.literal(true),
+      createRepo: z5.boolean().optional(),
+      private: z5.boolean().optional()
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Confirm publishing with a project, repository and confirm=true", "invalid_input");
+    const { owner, repo, projectId } = parsed.data;
+    const files = publishableFiles(projectId, req.user.id);
+    if (files.length === 0) fail(400, "The project has no text files to publish", "empty_project");
+    if (parsed.data.createRepo) {
+      const existing = await fetch(`${API}/repos/${owner}/${repo}`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "nova-ai-studio" }
+      });
+      if (existing.status === 404) {
+        const createResponse = await fetch(`${API}/user/repos`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "nova-ai-studio"
+          },
+          body: JSON.stringify({ name: repo, private: Boolean(parsed.data.private), auto_init: true })
+        });
+        if (!createResponse.ok) {
+          const payload = await createResponse.json().catch(() => ({}));
+          fail(createResponse.status === 422 ? 409 : 502, payload.message || `GitHub repository creation failed (${createResponse.status})`, "github_create_failed");
+        }
+      } else if (!existing.ok) {
+        fail(502, `GitHub repository lookup failed (${existing.status})`, "github_error");
+      }
+    }
+    const plan = await buildPublishPlan(token, owner, repo, parsed.data.branch ?? null, files);
+    const branch = plan.branch;
+    const changes = [...plan.added.map((f) => ({ ...f, kind: "added" })), ...plan.modified.map((f) => ({ ...f, kind: "modified" })), ...plan.deleted.map((f) => ({ path: f.path, size: 0, kind: "deleted" }))];
+    if (changes.length === 0) {
+      res.json({ ok: true, noChanges: true, branch, commitSha: plan.head?.sha ?? null, htmlUrl: `https://github.com/${owner}/${repo}` });
+      return;
+    }
+    let baseTree = void 0;
+    let parentSha = void 0;
+    if (plan.head?.treeSha) {
+      baseTree = plan.head.treeSha;
+      parentSha = plan.head.sha;
+    } else if (plan.repoExists) {
+      const repoResponse = await githubFetch(token, `/repos/${owner}/${repo}`);
+      const info = await repoResponse.json();
+      const defaultHead = await remoteBranchHead(token, owner, repo, info.default_branch);
+      if (defaultHead?.treeSha) {
+        baseTree = defaultHead.treeSha;
+        parentSha = defaultHead.sha;
+      }
+    }
+    const treeEntries = [];
+    const filesToWrite = files.filter((file) => changes.some((c) => c.path === file.path && c.kind !== "deleted"));
+    for (const file of filesToWrite) {
+      const blobResponse = await githubFetch(token, `/repos/${owner}/${repo}/git/blobs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: file.content, encoding: "utf-8" })
+      });
+      const blob = await blobResponse.json();
+      treeEntries.push({ path: file.path.replace(/^\/+/, ""), mode: "100644", type: "blob", sha: blob.sha });
+    }
+    for (const del of plan.deleted) {
+      treeEntries.push({ path: del.path, mode: "100644", type: "blob", sha: null });
+    }
+    const treeResponse = await githubFetch(token, `/repos/${owner}/${repo}/git/trees`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ base_tree: baseTree, tree: treeEntries })
+    });
+    const tree = await treeResponse.json();
+    const message = parsed.data.message?.trim() || `Publish project from NOVA (${(/* @__PURE__ */ new Date()).toISOString()})`;
+    const commitResponse = await githubFetch(token, `/repos/${owner}/${repo}/git/commits`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message, tree: tree.sha, parents: parentSha ? [parentSha] : [] })
+    });
+    const commit = await commitResponse.json();
+    if (plan.head) {
+      await githubFetch(token, `/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sha: commit.sha, force: false })
+      });
+    } else {
+      await githubFetch(token, `/repos/${owner}/${repo}/git/refs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: commit.sha })
+      });
+    }
+    res.json({
+      ok: true,
+      branch,
+      commitSha: commit.sha,
+      htmlUrl: `https://github.com/${owner}/${repo}/tree/${encodeURIComponent(branch)}`,
+      added: plan.added.length,
+      modified: plan.modified.length,
+      deleted: plan.deleted.length
+    });
+  })
+);
 async function runImport(args) {
   const update = (fields) => {
     db.prepare(
@@ -3355,23 +4001,1082 @@ async function runImport(args) {
   }
 }
 
+// server/routes/upgrades.ts
+init_db();
+init_auth();
+import crypto7 from "node:crypto";
+import fs4 from "node:fs";
+import path4 from "node:path";
+import Database2 from "better-sqlite3";
+import { Router as Router6 } from "express";
+import { z as z6 } from "zod";
+init_crypto();
+init_env();
+var adminUpgradeRouter = Router6();
+var platformUpgradeRouter = Router6();
+var agentRouter = Router6();
+adminUpgradeRouter.use(requireAdmin);
+function modelRow(ref) {
+  return db.prepare("SELECT * FROM ai_models WHERE id = ? OR model_id = ? LIMIT 1").get(ref, ref);
+}
+function requireModel(ref, field) {
+  if (!ref) return null;
+  const row = modelRow(ref);
+  if (!row) fail(400, `Unknown model for ${field}`, "invalid_model");
+  return row.id;
+}
+function providerModelConfig(row) {
+  const apiKey = decryptSecret(row.api_key_enc);
+  if (!apiKey && row.provider_kind !== "openai_compatible") {
+    fail(400, "This provider has no usable API key", "missing_key");
+  }
+  return {
+    kind: row.provider_kind,
+    baseUrl: row.base_url,
+    apiKey: apiKey || "local",
+    name: row.provider_name,
+    viaAgent: row.provider_scope === "local"
+  };
+}
+adminUpgradeRouter.get(
+  "/groups",
+  asyncRoute(async (_req, res) => {
+    const groups = db.prepare("SELECT * FROM model_groups ORDER BY name COLLATE NOCASE").all();
+    const members = db.prepare(
+      `SELECT gm.group_id, gm.expires_at, u.id, u.email, u.username, u.role
+         FROM model_group_members gm JOIN users u ON u.id = gm.user_id`
+    ).all();
+    const models = db.prepare(
+      `SELECT gm.group_id, gm.model_id, gm.effect, gm.expires_at, m.model_id AS model_code, m.display_name
+         FROM model_group_models gm JOIN ai_models m ON m.id = gm.model_id`
+    ).all();
+    res.json({
+      groups: groups.map((g) => ({
+        id: g.id,
+        name: g.name,
+        description: g.description,
+        enabled: g.enabled === 1,
+        fixedModelId: g.fixed_model_id,
+        createdAt: g.created_at,
+        updatedAt: g.updated_at,
+        members: members.filter((m) => m.group_id === g.id).map((m) => ({ userId: m.id, email: m.email, username: m.username, role: m.role, expiresAt: m.expires_at })),
+        models: models.filter((m) => m.group_id === g.id).map((m) => ({ modelId: m.model_id, modelCode: m.model_code, displayName: m.display_name, effect: m.effect, expiresAt: m.expires_at }))
+      })),
+      precedence: ["individual deny", "individual allow", "account fixed/individual/approved mode", "group denies", "group allows", "inherit unrestricted when no group"],
+      modes: ["inherit", "fixed", "approved", "individual"]
+    });
+  })
+);
+var groupSchema = z6.object({
+  name: z6.string().min(1).max(80),
+  description: z6.string().max(500).optional(),
+  enabled: z6.boolean().optional(),
+  fixedModelId: z6.string().nullable().optional()
+});
+adminUpgradeRouter.post(
+  "/groups",
+  asyncRoute(async (req, res) => {
+    const parsed = groupSchema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Group name is required", "invalid_input");
+    const dup = db.prepare("SELECT id FROM model_groups WHERE name = ? COLLATE NOCASE").get(parsed.data.name.trim());
+    if (dup) fail(409, "A group with this name already exists", "group_exists");
+    const id = newId("grp");
+    const now = nowIso();
+    db.prepare(
+      "INSERT INTO model_groups (id, name, description, enabled, fixed_model_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    ).run(id, parsed.data.name.trim(), parsed.data.description ?? "", parsed.data.enabled === false ? 0 : 1, requireModel(parsed.data.fixedModelId, "fixedModelId"), now, now);
+    res.status(201).json({ group: db.prepare("SELECT * FROM model_groups WHERE id = ?").get(id) });
+  })
+);
+adminUpgradeRouter.patch(
+  "/groups/:id",
+  asyncRoute(async (req, res) => {
+    const existing = db.prepare("SELECT * FROM model_groups WHERE id = ?").get(String(req.params.id));
+    if (!existing) fail(404, "Group not found", "group_not_found");
+    const parsed = groupSchema.partial().safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Invalid group update", "invalid_input");
+    const fixed = parsed.data.fixedModelId === void 0 ? existing.fixed_model_id : requireModel(parsed.data.fixedModelId, "fixedModelId");
+    db.prepare("UPDATE model_groups SET name = ?, description = ?, enabled = ?, fixed_model_id = ?, updated_at = ? WHERE id = ?").run(
+      parsed.data.name?.trim() || existing.name,
+      parsed.data.description ?? existing.description,
+      parsed.data.enabled === void 0 ? existing.enabled : parsed.data.enabled ? 1 : 0,
+      fixed,
+      nowIso(),
+      existing.id
+    );
+    res.json({ group: db.prepare("SELECT * FROM model_groups WHERE id = ?").get(existing.id) });
+  })
+);
+adminUpgradeRouter.delete(
+  "/groups/:id",
+  asyncRoute(async (req, res) => {
+    const result = db.prepare("DELETE FROM model_groups WHERE id = ?").run(String(req.params.id));
+    if (result.changes === 0) fail(404, "Group not found", "group_not_found");
+    res.json({ ok: true });
+  })
+);
+adminUpgradeRouter.post(
+  "/groups/:id/members",
+  asyncRoute(async (req, res) => {
+    const parsed = z6.object({ userId: z6.string().min(1), expiresAt: z6.string().datetime().nullable().optional() }).safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "userId is required", "invalid_input");
+    const group = db.prepare("SELECT id FROM model_groups WHERE id = ?").get(String(req.params.id));
+    if (!group) fail(404, "Group not found", "group_not_found");
+    const user = db.prepare("SELECT id FROM users WHERE id = ?").get(parsed.data.userId);
+    if (!user) fail(404, "User not found", "user_not_found");
+    db.prepare("INSERT OR REPLACE INTO model_group_members (group_id, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)").run(
+      String(req.params.id),
+      parsed.data.userId,
+      parsed.data.expiresAt ?? null,
+      nowIso()
+    );
+    res.status(201).json({ ok: true });
+  })
+);
+adminUpgradeRouter.delete(
+  "/groups/:id/members/:userId",
+  asyncRoute(async (req, res) => {
+    db.prepare("DELETE FROM model_group_members WHERE group_id = ? AND user_id = ?").run(String(req.params.id), String(req.params.userId));
+    res.json({ ok: true });
+  })
+);
+adminUpgradeRouter.post(
+  "/groups/:id/models",
+  asyncRoute(async (req, res) => {
+    const parsed = z6.object({ modelId: z6.string().min(1), effect: z6.enum(["allow", "deny"]).optional(), expiresAt: z6.string().datetime().nullable().optional() }).safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "modelId is required", "invalid_input");
+    const group = db.prepare("SELECT id FROM model_groups WHERE id = ?").get(String(req.params.id));
+    if (!group) fail(404, "Group not found", "group_not_found");
+    const modelId = requireModel(parsed.data.modelId, "modelId");
+    db.prepare("INSERT OR REPLACE INTO model_group_models (group_id, model_id, effect, expires_at) VALUES (?, ?, ?, ?)").run(
+      String(req.params.id),
+      modelId,
+      parsed.data.effect ?? "allow",
+      parsed.data.expiresAt ?? null
+    );
+    res.status(201).json({ ok: true });
+  })
+);
+adminUpgradeRouter.delete(
+  "/groups/:id/models/:modelId",
+  asyncRoute(async (req, res) => {
+    const modelId = requireModel(String(req.params.modelId), "modelId") ?? String(req.params.modelId);
+    db.prepare("DELETE FROM model_group_models WHERE group_id = ? AND model_id = ?").run(String(req.params.id), modelId);
+    res.json({ ok: true });
+  })
+);
+adminUpgradeRouter.get(
+  "/access/users",
+  asyncRoute(async (req, res) => {
+    const q = String(req.query.q ?? "").trim().toLowerCase();
+    const rows = db.prepare("SELECT id, email, username, role, created_at FROM users ORDER BY created_at DESC LIMIT 200").all();
+    const filtered = q ? rows.filter((u) => u.email.toLowerCase().includes(q) || u.username.toLowerCase().includes(q)) : rows;
+    const groups = db.prepare("SELECT gm.user_id, gm.group_id, g.name FROM model_group_members gm JOIN model_groups g ON g.id = gm.group_id").all();
+    const users = filtered.map((u) => {
+      const account = db.prepare("SELECT * FROM user_model_access WHERE user_id = ?").get(u.id);
+      const perms = db.prepare(
+        `SELECT p.model_id, p.effect, p.expires_at, p.note, m.model_id AS model_code, m.display_name
+           FROM user_model_permissions p JOIN ai_models m ON m.id = p.model_id WHERE p.user_id = ?`
+      ).all(u.id);
+      const catalog = catalogFor({ id: u.id, role: u.role });
+      return {
+        id: u.id,
+        email: u.email,
+        username: u.username,
+        role: u.role,
+        account: {
+          mode: account?.mode ?? "inherit",
+          fixedModelId: account?.fixed_model_id ?? null,
+          defaultModelId: account?.default_model_id ?? null,
+          enabled: account ? account.enabled === 1 : true,
+          expiresAt: account?.expires_at ?? null
+        },
+        groups: groups.filter((g) => g.user_id === u.id).map((g) => ({ id: g.group_id, name: g.name })),
+        permissions: perms.map((p) => ({
+          modelId: p.model_id,
+          modelCode: p.model_code,
+          displayName: p.display_name,
+          effect: p.effect,
+          expiresAt: p.expires_at,
+          note: p.note
+        })),
+        visibleModels: catalog.filter((m) => m.available).map((m) => ({ id: m.id, modelId: m.modelId, displayName: m.displayName })),
+        localAi: localGrantStatus({ id: u.id, role: u.role }) === "granted"
+      };
+    });
+    const models = db.prepare("SELECT id, model_id, display_name, enabled FROM ai_models ORDER BY display_name").all();
+    res.json({ users, models, accessContext: loadAccessContext(null) && void 0 });
+  })
+);
+var accountAccessSchema = z6.object({
+  mode: z6.enum(["inherit", "fixed", "approved", "individual"]).optional(),
+  fixedModelId: z6.string().nullable().optional(),
+  defaultModelId: z6.string().nullable().optional(),
+  enabled: z6.boolean().optional(),
+  expiresAt: z6.string().datetime().nullable().optional()
+});
+adminUpgradeRouter.put(
+  "/access/users/:userId",
+  asyncRoute(async (req, res) => {
+    const user = db.prepare("SELECT id, role FROM users WHERE id = ?").get(String(req.params.userId));
+    if (!user) fail(404, "User not found", "user_not_found");
+    const parsed = accountAccessSchema.safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Invalid access configuration", "invalid_input");
+    const existing = db.prepare("SELECT * FROM user_model_access WHERE user_id = ?").get(user.id);
+    const mode = parsed.data.mode ?? existing?.mode ?? "inherit";
+    const fixed = parsed.data.fixedModelId === void 0 ? existing?.fixed_model_id ?? null : requireModel(parsed.data.fixedModelId, "fixedModelId");
+    const def = parsed.data.defaultModelId === void 0 ? existing?.default_model_id ?? null : requireModel(parsed.data.defaultModelId, "defaultModelId");
+    if (mode === "fixed" && !fixed) fail(400, "Fixed-model mode requires a fixed model", "fixed_model_required");
+    db.prepare(
+      `INSERT INTO user_model_access (user_id, mode, fixed_model_id, default_model_id, enabled, expires_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET mode = excluded.mode, fixed_model_id = excluded.fixed_model_id,
+         default_model_id = excluded.default_model_id, enabled = excluded.enabled, expires_at = excluded.expires_at, updated_at = excluded.updated_at`
+    ).run(
+      user.id,
+      mode,
+      fixed,
+      def,
+      parsed.data.enabled === void 0 ? existing ? existing.enabled === 1 ? 1 : 0 : 1 : parsed.data.enabled ? 1 : 0,
+      parsed.data.expiresAt === void 0 ? existing?.expires_at ?? null : parsed.data.expiresAt,
+      nowIso()
+    );
+    res.json({ ok: true, account: db.prepare("SELECT * FROM user_model_access WHERE user_id = ?").get(user.id) });
+  })
+);
+adminUpgradeRouter.put(
+  "/access/users/:userId/models/:modelId",
+  asyncRoute(async (req, res) => {
+    const user = db.prepare("SELECT id FROM users WHERE id = ?").get(String(req.params.userId));
+    if (!user) fail(404, "User not found", "user_not_found");
+    const modelId = requireModel(String(req.params.modelId), "modelId");
+    const parsed = z6.object({ effect: z6.enum(["allow", "deny"]), expiresAt: z6.string().datetime().nullable().optional(), note: z6.string().max(300).optional() }).safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "effect must be allow or deny", "invalid_input");
+    db.prepare(
+      `INSERT INTO user_model_permissions (user_id, model_id, effect, expires_at, note, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id, model_id) DO UPDATE SET effect = excluded.effect, expires_at = excluded.expires_at, note = excluded.note`
+    ).run(String(req.params.userId), modelId, parsed.data.effect, parsed.data.expiresAt ?? null, parsed.data.note ?? null, nowIso());
+    res.json({ ok: true });
+  })
+);
+adminUpgradeRouter.delete(
+  "/access/users/:userId/models/:modelId",
+  asyncRoute(async (req, res) => {
+    const modelId = requireModel(String(req.params.modelId), "modelId") ?? String(req.params.modelId);
+    db.prepare("DELETE FROM user_model_permissions WHERE user_id = ? AND model_id = ?").run(String(req.params.userId), modelId);
+    res.json({ ok: true });
+  })
+);
+adminUpgradeRouter.get(
+  "/local-ai/access",
+  asyncRoute(async (req, res) => {
+    const q = String(req.query.q ?? "").trim().toLowerCase();
+    const users = db.prepare("SELECT id, email, username, role FROM users ORDER BY created_at DESC LIMIT 500").all();
+    const access = db.prepare("SELECT * FROM local_ai_access ORDER BY updated_at DESC").all();
+    const byUser = new Map(access.map((a) => [a.user_id, a]));
+    const items = users.filter((u) => !q || u.email.toLowerCase().includes(q) || u.username.toLowerCase().includes(q)).map((u) => {
+      const a = byUser.get(u.id);
+      return {
+        userId: u.id,
+        email: u.email,
+        username: u.username,
+        role: u.role,
+        status: a ? a.expires_at && String(a.expires_at) <= nowIso() ? "expired" : a.status : "none",
+        note: a?.note ?? null,
+        expiresAt: a?.expires_at ?? null,
+        updatedAt: a?.updated_at ?? null
+      };
+    });
+    const localProviders = db.prepare("SELECT id, name, base_url, enabled, audience, last_test_ok, last_test_at, last_test_error FROM ai_providers WHERE scope = 'local'").all();
+    res.json({ users: items, authorized: items.filter((i) => i.status === "granted"), invitations: items.filter((i) => i.status === "invited"), localProviders, agent: agentStatus() });
+  })
+);
+adminUpgradeRouter.put(
+  "/local-ai/access/:userId",
+  asyncRoute(async (req, res) => {
+    const user = db.prepare("SELECT id FROM users WHERE id = ?").get(String(req.params.userId));
+    if (!user) fail(404, "User not found", "user_not_found");
+    const parsed = z6.object({ status: z6.enum(["granted", "invited", "revoked", "none"]), note: z6.string().max(300).optional(), expiresAt: z6.string().datetime().nullable().optional() }).safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Invalid local AI access update", "invalid_input");
+    if (parsed.data.status === "none" || parsed.data.status === "revoked") {
+      db.prepare("DELETE FROM local_ai_access WHERE user_id = ?").run(String(req.params.userId));
+      res.json({ ok: true, status: "none" });
+      return;
+    }
+    const now = nowIso();
+    db.prepare(
+      `INSERT INTO local_ai_access (user_id, status, granted_by, note, created_at, updated_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET status = excluded.status, granted_by = excluded.granted_by, note = excluded.note,
+         updated_at = excluded.updated_at, expires_at = excluded.expires_at`
+    ).run(String(req.params.userId), parsed.data.status, req.user.id, parsed.data.note ?? null, now, now, parsed.data.expiresAt ?? null);
+    res.json({ ok: true, status: parsed.data.status });
+  })
+);
+adminUpgradeRouter.get(
+  "/local-ai/agent/status",
+  asyncRoute(async (_req, res) => {
+    res.json({ agent: agentStatus() });
+  })
+);
+adminUpgradeRouter.post(
+  "/local-ai/agent/token",
+  asyncRoute(async (_req, res) => {
+    const token = createAgentToken();
+    res.status(201).json({ token, agent: agentStatus() });
+  })
+);
+adminUpgradeRouter.delete(
+  "/local-ai/agent/token",
+  asyncRoute(async (_req, res) => {
+    revokeAgentToken();
+    res.json({ ok: true, agent: agentStatus() });
+  })
+);
+platformUpgradeRouter.get(
+  "/local-ai/me",
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const caller = req.user;
+    const status = localGrantStatus(caller);
+    const providers = db.prepare("SELECT id, name, enabled, last_test_ok FROM ai_providers WHERE scope = 'local' AND enabled = 1").all();
+    res.json({
+      status,
+      providersConfigured: providers.length > 0,
+      agentOnline: agentStatus().online,
+      availability: status === "granted" ? agentStatus().online ? "available" : "agent_offline" : status
+    });
+  })
+);
+platformUpgradeRouter.post(
+  "/local-ai/me/accept",
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const row = db.prepare("SELECT status, expires_at FROM local_ai_access WHERE user_id = ? AND status = 'invited'").get(req.user.id);
+    if (!row) fail(404, "No Local AI invitation found", "invitation_not_found");
+    if (row.expires_at && row.expires_at <= nowIso()) fail(410, "This invitation has expired", "invitation_expired");
+    db.prepare("UPDATE local_ai_access SET status = 'granted', updated_at = ? WHERE user_id = ?").run(nowIso(), req.user.id);
+    res.json({ ok: true, status: "granted" });
+  })
+);
+agentRouter.use((req, res, next) => {
+  const header = String(req.headers.authorization || "");
+  const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+  if (!token || !verifyAgentToken(token)) {
+    res.status(401).json({ error: "Invalid agent token", code: "agent_unauthorized" });
+    return;
+  }
+  next();
+});
+agentRouter.post(
+  "/poll",
+  asyncRoute(async (_req, res) => {
+    touchAgent();
+    const job = nextJobForAgent();
+    if (!job) {
+      res.json({});
+      return;
+    }
+    consumeAgentJob(job.id);
+    res.json(job);
+  })
+);
+agentRouter.post(
+  "/result/:id",
+  asyncRoute(async (req, res) => {
+    touchAgent();
+    const parsed = z6.object({ ok: z6.boolean(), result: z6.unknown().optional(), error: z6.string().max(1e3).optional() }).safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Invalid agent result", "invalid_input");
+    const handled = completeJob(String(req.params.id), parsed.data.ok, parsed.data.result, parsed.data.error);
+    if (!handled) {
+      res.status(404).json({ error: "Job not found or expired", code: "job_not_found" });
+      return;
+    }
+    res.json({ ok: true });
+  })
+);
+var PROTOCOL_CANDIDATES = ["openai_compatible", "openai", "anthropic", "gemini"];
+adminUpgradeRouter.post(
+  "/providers/:id/detect-protocol",
+  asyncRoute(async (req, res) => {
+    const existing = db.prepare("SELECT * FROM ai_providers WHERE id = ?").get(String(req.params.id));
+    if (!existing) fail(404, "Provider not found", "provider_not_found");
+    const apiKey = decryptSecret(existing.api_key_enc);
+    if (!apiKey) fail(400, "Add an API key before detecting the protocol", "missing_key");
+    const base = { baseUrl: existing.base_url, apiKey, name: existing.name, viaAgent: existing.scope === "local" };
+    const attempts = [];
+    let detected = null;
+    for (const kind of PROTOCOL_CANDIDATES) {
+      try {
+        await listProviderModels({ ...base, kind });
+        detected = kind;
+        attempts.push({ kind, ok: true });
+        break;
+      } catch (err) {
+        attempts.push({ kind, ok: false, error: (err instanceof Error ? err.message : "failed").slice(0, 200) });
+      }
+    }
+    const at = nowIso();
+    if (detected) {
+      db.prepare(
+        "UPDATE ai_providers SET detected_kind = ?, detected_at = ?, last_test_at = ?, last_test_ok = 1, last_test_error = NULL, kind = CASE WHEN protocol_auto = 1 THEN ? ELSE kind END WHERE id = ?"
+      ).run(detected, at, at, detected, existing.id);
+    } else {
+      db.prepare("UPDATE ai_providers SET detected_at = ?, last_test_at = ?, last_test_ok = 0, last_test_error = ? WHERE id = ?").run(
+        at,
+        at,
+        "Could not detect a compatible protocol. Check the Base URL and API key, or select the protocol manually.",
+        existing.id
+      );
+    }
+    const saved = db.prepare("SELECT * FROM ai_providers WHERE id = ?").get(existing.id);
+    res.json({
+      detected,
+      applied: Boolean(detected && existing.protocol_auto === 1),
+      protocolAuto: saved.protocol_auto === 1,
+      kind: saved.kind,
+      enabled: saved.enabled === 1,
+      attempts,
+      error: detected ? null : "No supported protocol responded at this endpoint"
+    });
+  })
+);
+adminUpgradeRouter.post(
+  "/providers/:id/test-model",
+  asyncRoute(async (req, res) => {
+    const parsed = z6.object({ modelId: z6.string().min(1) }).safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "modelId is required", "invalid_input");
+    const row = db.prepare(
+      `SELECT m.*, p.kind AS provider_kind, p.base_url, p.api_key_enc, p.name AS provider_name, p.scope AS provider_scope,
+                p.enabled AS provider_enabled
+         FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id WHERE m.provider_id = ? AND (m.id = ? OR m.model_id = ?) LIMIT 1`
+    ).get(String(req.params.id), parsed.data.modelId, parsed.data.modelId);
+    if (!row) fail(404, "Model not found on this provider", "model_not_found");
+    const started = Date.now();
+    let text = "";
+    try {
+      const provider = providerModelConfig(row);
+      for await (const chunk of streamCompletion(provider, {
+        model: row.model_id,
+        messages: [{ role: "user", content: "Reply with the single word OK." }],
+        maxOutput: 16,
+        temperature: 0
+      })) {
+        text += chunk;
+        if (text.length > 200) break;
+      }
+      res.json({
+        connectivity: { ok: true, latencyMs: Date.now() - started, sample: text.slice(0, 120) },
+        activation: { providerEnabled: row.provider_enabled === 1, modelEnabled: row.enabled === 1, availableForChat: row.provider_enabled === 1 && row.enabled === 1 },
+        note: "Testing never changes provider or model activation."
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Model request failed";
+      res.status(502).json({
+        connectivity: { ok: false, latencyMs: Date.now() - started, error: message.slice(0, 400) },
+        activation: { providerEnabled: row.provider_enabled === 1, modelEnabled: row.enabled === 1, availableForChat: row.provider_enabled === 1 && row.enabled === 1 },
+        note: "Testing never changes provider or model activation."
+      });
+    }
+  })
+);
+var BACKUP_DIR = path4.join(DATA_DIR, "backups");
+fs4.mkdirSync(BACKUP_DIR, { recursive: true });
+var ENV_KEYS = [
+  "GOOGLE_CLIENT_ID",
+  "GOOGLE_CLIENT_SECRET",
+  "GITHUB_CLIENT_ID",
+  "GITHUB_CLIENT_SECRET",
+  "MICROSOFT_CLIENT_ID",
+  "MICROSOFT_CLIENT_SECRET",
+  "APPLE_CLIENT_ID",
+  "APPLE_CLIENT_SECRET",
+  "OWNER_EMAIL",
+  "APP_SECRET",
+  "DATA_DIR",
+  "DB_FILE",
+  "PORT",
+  "NODE_ENV",
+  "MAX_UPLOAD_BYTES"
+];
+function listBackups() {
+  return fs4.readdirSync(BACKUP_DIR).filter((f) => f.endsWith(".db")).map((name) => {
+    const stat = fs4.statSync(path4.join(BACKUP_DIR, name));
+    return { name, sizeBytes: stat.size, createdAt: stat.mtime.toISOString() };
+  }).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+function validateBackupFile(file) {
+  let handle = null;
+  try {
+    handle = new Database2(file, { readonly: true, fileMustExist: true });
+    const integrityRows = handle.pragma("integrity_check");
+    const integrity = String(integrityRows[0]?.integrity_check ?? "unknown");
+    const tables = handle.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().n;
+    return { ok: integrity === "ok" && tables > 0, integrity, tables };
+  } catch (err) {
+    return { ok: false, integrity: "error", tables: 0, error: err instanceof Error ? err.message : "Invalid backup" };
+  } finally {
+    handle?.close();
+  }
+}
+function safeBackupName(name) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\.db$/.test(name) || name.includes("..")) fail(400, "Invalid backup name", "invalid_backup_name");
+  return path4.join(BACKUP_DIR, name);
+}
+adminUpgradeRouter.get(
+  "/infrastructure",
+  asyncRoute(async (_req, res) => {
+    const started = process.uptime();
+    let dbStatus = { ok: false };
+    try {
+      const pageCount = db.pragma("page_count", { simple: true }) ?? 0;
+      const pageSize = db.pragma("page_size", { simple: true }) ?? 0;
+      const journalMode = db.pragma("journal_mode", { simple: true });
+      const freePages = db.pragma("freelist_count", { simple: true }) ?? 0;
+      const dbStat = fs4.existsSync(DB_FILE) ? fs4.statSync(DB_FILE) : null;
+      const walStat = fs4.existsSync(`${DB_FILE}-wal`) ? fs4.statSync(`${DB_FILE}-wal`) : null;
+      const tableRows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all();
+      const tables = tableRows.map((t) => {
+        const count = db.prepare(`SELECT COUNT(*) AS n FROM "${t.name.replace(/"/g, '""')}"`).get().n;
+        return { name: t.name, rows: count };
+      });
+      dbStatus = {
+        ok: db.prepare("SELECT 1 AS ok").get().ok === 1,
+        engine: "SQLite (better-sqlite3)",
+        file: DB_FILE,
+        sizeBytes: dbStat?.size ?? 0,
+        walSizeBytes: walStat?.size ?? 0,
+        pageCount,
+        pageSize,
+        computedBytes: pageCount * pageSize,
+        freePages,
+        journalMode,
+        schemaVersion: db.pragma("user_version", { simple: true }),
+        integrity: String(db.pragma("quick_check")[0]?.quick_check ?? "unknown"),
+        tables
+      };
+    } catch (err) {
+      dbStatus = { ok: false, engine: "SQLite", error: err instanceof Error ? err.message : "Database check failed" };
+    }
+    let uploadBytes = 0;
+    let uploadFiles = 0;
+    try {
+      for (const dir of [UPLOAD_DIR]) {
+        if (!fs4.existsSync(dir)) continue;
+        for (const entry of fs4.readdirSync(dir)) {
+          const p = path4.join(dir, entry);
+          const st = fs4.statSync(p);
+          if (st.isFile()) {
+            uploadFiles += 1;
+            uploadBytes += st.size;
+          }
+        }
+      }
+    } catch {
+    }
+    const uploadDbBytes = db.prepare("SELECT COALESCE(SUM(size), 0) AS s, COUNT(*) AS n FROM uploads").get();
+    const projectFiles = db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM project_files").get();
+    const errorCount24h = db.prepare("SELECT COUNT(*) AS n FROM error_logs WHERE created_at >= ?").get(new Date(Date.now() - 24 * 36e5).toISOString()).n;
+    const providers = db.prepare("SELECT id, name, kind, scope, enabled, audience, last_test_at, last_test_ok, last_test_error, protocol_auto, detected_kind FROM ai_providers").all();
+    const backupData = listBackups();
+    const lastBackup = backupData[0]?.createdAt ?? null;
+    const backupStale = !lastBackup || Date.now() - Date.parse(lastBackup) > 7 * 24 * 36e5;
+    const unhealthyProviders = providers.filter((p) => p.last_test_ok === 0);
+    const alerts = [];
+    if (!dbStatus.ok) alerts.push({ severity: "critical", message: "Database check failed", action: "Inspect database logs and disk space" });
+    if (backupStale) alerts.push({ severity: backupData.length ? "warning" : "info", message: backupData.length ? "No backup in the last 7 days" : "No backups yet", action: "Create a database backup in Database & Backups" });
+    if (!agentStatus().online && providers.some((p) => p.scope === "local")) alerts.push({ severity: "warning", message: "Local AI agent is offline", action: "Start the local agent on the administrator computer" });
+    if (unhealthyProviders.length) alerts.push({ severity: "warning", message: `${unhealthyProviders.length} provider(s) last connection test failed`, action: "Review provider settings and connectivity" });
+    if (errorCount24h > 0) alerts.push({ severity: "info", message: `${errorCount24h} error log entry(ies) in the last 24 hours`, action: "Review logs" });
+    res.json({
+      generatedAt: nowIso(),
+      health: {
+        status: !dbStatus.ok ? "critical" : alerts.some((a) => a.severity === "warning") ? "degraded" : "healthy",
+        database: dbStatus.ok,
+        providerConfigured: providers.filter((p) => p.enabled === 1).length,
+        providerEnabled: providers.filter((p) => p.enabled === 1).length,
+        providerTestsFailing: unhealthyProviders.length,
+        localAgent: agentStatus(),
+        backups: { count: backupData.length, lastBackupAt: lastBackup, stale: backupStale },
+        recentErrors24h: errorCount24h
+      },
+      alerts,
+      app: {
+        version: process.env.npm_package_version || "2.0.0",
+        node: process.version,
+        platform: process.platform,
+        environment: NODE_ENV,
+        uptimeSeconds: Math.floor(started),
+        pid: process.pid,
+        memory: {
+          rssBytes: process.memoryUsage().rss,
+          heapUsedBytes: process.memoryUsage().heapUsed,
+          heapTotalBytes: process.memoryUsage().heapTotal
+        },
+        cpuCount: 1,
+        buildTime: process.env.BUILD_TIME || null,
+        commit: process.env.GIT_COMMIT || null
+      },
+      environment: {
+        variables: ENV_KEYS.map((name) => ({
+          name,
+          configured: Boolean(process.env[name]),
+          secret: /SECRET|TOKEN|KEY|PASSWORD|EMAIL/i.test(name),
+          value: null
+        })),
+        note: "Only configuration status is exposed. Secret values are never returned."
+      },
+      database: dbStatus,
+      storage: {
+        sqlite: dbStatus,
+        dataDir: DATA_DIR,
+        uploads: { directory: UPLOAD_DIR, filesOnDisk: uploadFiles, bytesOnDisk: uploadBytes, records: uploadDbBytes.n, recordedBytes: uploadDbBytes.s },
+        projectFiles,
+        backups: { directory: BACKUP_DIR, count: backupData.length, latest: backupData[0] ?? null },
+        persistenceWarning: "NOVA stores data in its SQLite file and DATA_DIR. If that directory is not persistent, data is lost when the container is recreated. Create regular backups."
+      },
+      network: {
+        port: PORT,
+        bindHost: "0.0.0.0",
+        protocol: "HTTP + Server-Sent Events for chat streaming",
+        websocket: { supported: false, note: "NOVA does not currently use WebSocket endpoints." },
+        note: "Shows the NOVA application network configuration only; AppJet private platform infrastructure is not exposed."
+      },
+      logs: {
+        recentErrors: db.prepare("SELECT id, level, scope, message, meta, user_id, created_at FROM error_logs ORDER BY created_at DESC LIMIT 20").all()
+      },
+      providers: providers.map((p) => ({
+        id: p.id,
+        name: p.name,
+        kind: p.kind,
+        scope: p.scope,
+        enabled: p.enabled === 1,
+        audience: p.audience,
+        protocolAuto: p.protocol_auto === 1,
+        detectedKind: p.detected_kind,
+        lastTestAt: p.last_test_at,
+        lastTestOk: p.last_test_ok === null ? null : p.last_test_ok === 1,
+        lastTestError: p.last_test_error
+      }))
+    });
+  })
+);
+adminUpgradeRouter.get(
+  "/infrastructure/logs",
+  asyncRoute(async (req, res) => {
+    const q = String(req.query.q ?? "").trim();
+    const scope = String(req.query.scope ?? "").trim();
+    const limit = clamp(Number(req.query.limit ?? 100) || 100, 1, 500);
+    const clauses = [];
+    const args = [];
+    if (q) {
+      clauses.push("(message LIKE ? OR scope LIKE ? OR COALESCE(meta, '') LIKE ?)");
+      args.push(`%${q}%`, `%${q}%`, `%${q}%`);
+    }
+    if (scope) {
+      clauses.push("scope = ?");
+      args.push(scope);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const logs = db.prepare(`SELECT id, level, scope, message, meta, user_id, created_at FROM error_logs ${where} ORDER BY created_at DESC LIMIT ?`).all(...args, limit);
+    const scopes = db.prepare("SELECT DISTINCT scope FROM error_logs ORDER BY scope").all();
+    res.json({ logs, scopes });
+  })
+);
+adminUpgradeRouter.get(
+  "/backups",
+  asyncRoute(async (_req, res) => {
+    const backups = listBackups();
+    res.json({
+      backups,
+      directory: BACKUP_DIR,
+      persistent: false,
+      warning: "Backups are stored inside DATA_DIR. Download or copy them elsewhere if the container storage is temporary."
+    });
+  })
+);
+adminUpgradeRouter.post(
+  "/backups",
+  asyncRoute(async (req, res) => {
+    const label = typeof req.body?.label === "string" ? req.body.label.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 30) : "";
+    const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
+    const name = `nova-${stamp}${label ? `-${label}` : ""}-${crypto7.randomBytes(3).toString("hex")}.db`;
+    const dest = path4.join(BACKUP_DIR, name);
+    await db.backup(dest);
+    const validation = validateBackupFile(dest);
+    if (!validation.ok) fail(500, "Backup verification failed", "backup_invalid");
+    const stat = fs4.statSync(dest);
+    res.status(201).json({ backup: { name, sizeBytes: stat.size, createdAt: stat.mtime.toISOString() }, validation });
+  })
+);
+adminUpgradeRouter.post(
+  "/backups/:name/validate",
+  asyncRoute(async (req, res) => {
+    const file = safeBackupName(String(req.params.name));
+    if (!fs4.existsSync(file)) fail(404, "Backup not found", "backup_not_found");
+    res.json({ backup: req.params.name, validation: validateBackupFile(file) });
+  })
+);
+adminUpgradeRouter.post(
+  "/backups/:name/restore",
+  asyncRoute(async (req, res) => {
+    const name = String(req.params.name);
+    const file = safeBackupName(name);
+    if (!fs4.existsSync(file)) fail(404, "Backup not found", "backup_not_found");
+    if (req.body?.confirm !== name) fail(400, "Restore confirmation must exactly match the backup filename", "confirmation_required");
+    const validation = validateBackupFile(file);
+    if (!validation.ok) fail(400, `Backup failed validation: ${validation.error || validation.integrity}`, "backup_invalid");
+    const preRestoreName = `pre-restore-${(/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-")}-${crypto7.randomBytes(2).toString("hex")}.db`;
+    await db.backup(path4.join(BACKUP_DIR, preRestoreName));
+    let backupHandle = null;
+    try {
+      backupHandle = new Database2(file, { readonly: true, fileMustExist: true });
+      const backupTables = backupHandle.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all();
+      const currentTables = new Set(
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all().map((t) => t.name)
+      );
+      db.pragma("foreign_keys = OFF");
+      db.prepare("ATTACH DATABASE ? AS bak").run(file);
+      try {
+        const restoreTx = db.transaction(() => {
+          for (const { name: table } of backupTables) {
+            const safe = table.replace(/"/g, '""');
+            if (!currentTables.has(table)) {
+              const createSql = backupHandle.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)?.sql;
+              if (createSql) db.exec(createSql);
+            }
+            const targetCols = db.prepare(`PRAGMA table_info("${safe}")`).all().map((c) => c.name);
+            const sourceCols = new Set(
+              backupHandle.prepare(`PRAGMA table_info("${safe}")`).all().map((c) => c.name)
+            );
+            const cols = targetCols.filter((c) => sourceCols.has(c));
+            if (!cols.length) continue;
+            const colList = cols.map((c) => `"${c.replace(/"/g, '""')}"`).join(", ");
+            db.prepare(`DELETE FROM "${safe}"`).run();
+            db.prepare(`INSERT INTO "${safe}" (${colList}) SELECT ${colList} FROM bak."${safe}"`).run();
+          }
+        });
+        restoreTx();
+      } finally {
+        db.exec("DETACH DATABASE bak");
+      }
+      db.pragma("foreign_keys = ON");
+      db.pragma("journal_mode = WAL");
+      db.pragma("busy_timeout = 5000");
+      const fkViolations = db.pragma("foreign_key_check");
+      if (fkViolations.length > 0) throw new Error(`Restored data failed foreign-key check (${fkViolations[0]?.table ?? "unknown table"})`);
+      const ok = db.prepare("SELECT 1 AS ok").get().ok === 1;
+      if (!ok) throw new Error("Restored database did not respond");
+      backupHandle?.close();
+      backupHandle = null;
+      logError("admin.backup_restore", `Restored database from backup ${name}`, { backup: name, preRestore: preRestoreName }, req.user.id);
+      res.json({ ok: true, restored: name, safetyBackup: preRestoreName, validation });
+    } catch (err) {
+      backupHandle?.close();
+      fail(500, `Restore failed: ${err instanceof Error ? err.message : "unknown error"}`, "restore_failed");
+    }
+  })
+);
+function readRouting() {
+  const raw = getSetting("fallback_config", "");
+  if (!raw) {
+    return {
+      enabled: false,
+      primaryModelId: null,
+      fallbacks: [],
+      triggers: { providerFailure: true, modelUnavailable: true, timeout: true, rateLimited: true }
+    };
+  }
+  try {
+    const p = JSON.parse(raw);
+    return {
+      enabled: Boolean(p.enabled),
+      primaryModelId: p.primaryModelId ?? null,
+      fallbacks: Array.isArray(p.fallbacks) ? p.fallbacks.map((f, i) => ({ modelRowId: String(f.modelRowId), priority: Number(f.priority ?? i) })) : [],
+      triggers: {
+        providerFailure: p.triggers?.providerFailure !== false,
+        modelUnavailable: p.triggers?.modelUnavailable !== false,
+        timeout: p.triggers?.timeout !== false,
+        rateLimited: p.triggers?.rateLimited !== false
+      }
+    };
+  } catch {
+    return readRoutingFromEmpty();
+  }
+}
+function readRoutingFromEmpty() {
+  return { enabled: false, primaryModelId: null, fallbacks: [], triggers: { providerFailure: true, modelUnavailable: true, timeout: true, rateLimited: true } };
+}
+adminUpgradeRouter.get(
+  "/routing",
+  asyncRoute(async (_req, res) => {
+    const config = readRouting();
+    const models = db.prepare("SELECT m.id, m.model_id, m.display_name, m.enabled, p.name AS provider_name, p.enabled AS provider_enabled FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id ORDER BY p.name, m.display_name").all();
+    const events = db.prepare("SELECT * FROM fallback_events ORDER BY created_at DESC LIMIT 50").all();
+    res.json({ config, models, events });
+  })
+);
+adminUpgradeRouter.put(
+  "/routing",
+  asyncRoute(async (req, res) => {
+    const parsed = z6.object({
+      enabled: z6.boolean(),
+      primaryModelId: z6.string().nullable().optional(),
+      fallbacks: z6.array(z6.object({ modelRowId: z6.string().min(1), priority: z6.number().int().min(0).max(100).optional() })).max(8).optional(),
+      triggers: z6.object({ providerFailure: z6.boolean().optional(), modelUnavailable: z6.boolean().optional(), timeout: z6.boolean().optional(), rateLimited: z6.boolean().optional() }).optional()
+    }).safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Invalid routing configuration", "invalid_input");
+    const primary = requireModel(parsed.data.primaryModelId ?? null, "primaryModelId");
+    const fallbacks = (parsed.data.fallbacks ?? []).map((f, i) => ({ modelRowId: requireModel(f.modelRowId, "fallbacks"), priority: f.priority ?? i })).sort((a, b) => a.priority - b.priority);
+    const seen = /* @__PURE__ */ new Set();
+    for (const f of fallbacks) {
+      if (f.modelRowId === primary) fail(400, "A fallback cannot be the primary model", "invalid_fallback");
+      if (seen.has(f.modelRowId)) fail(400, "Duplicate fallback model", "invalid_fallback");
+      seen.add(f.modelRowId);
+    }
+    const config = {
+      enabled: parsed.data.enabled,
+      primaryModelId: primary,
+      fallbacks,
+      triggers: {
+        providerFailure: parsed.data.triggers?.providerFailure !== false,
+        modelUnavailable: parsed.data.triggers?.modelUnavailable !== false,
+        timeout: parsed.data.triggers?.timeout !== false,
+        rateLimited: parsed.data.triggers?.rateLimited !== false
+      }
+    };
+    setSetting("fallback_config", JSON.stringify(config));
+    res.json({ config });
+  })
+);
+adminUpgradeRouter.get(
+  "/routing/events",
+  asyncRoute(async (_req, res) => {
+    const events = db.prepare(
+      `SELECT e.*, pm.model_id AS primary_model_code, um.model_id AS used_model_code
+         FROM fallback_events e
+         LEFT JOIN ai_models pm ON pm.id = e.primary_model_id
+         LEFT JOIN ai_models um ON um.id = e.used_model_id
+         ORDER BY e.created_at DESC LIMIT 200`
+    ).all();
+    res.json({ events });
+  })
+);
+adminUpgradeRouter.get(
+  "/eval",
+  asyncRoute(async (_req, res) => {
+    const runs = db.prepare("SELECT * FROM eval_runs ORDER BY created_at DESC LIMIT 20").all().map((r) => ({
+      ...r,
+      results: JSON.parse(String(r.results || "[]"))
+    }));
+    const models = db.prepare(
+      `SELECT m.id, m.model_id, m.display_name, m.enabled, m.context_window, m.max_output,
+                p.id AS provider_id, p.name AS provider_name, p.kind AS provider_kind, p.enabled AS provider_enabled,
+                p.scope AS provider_scope, p.audience AS provider_audience, p.last_test_ok
+         FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id ORDER BY p.name, m.display_name`
+    ).all();
+    res.json({ runs, models });
+  })
+);
+adminUpgradeRouter.post(
+  "/eval",
+  asyncRoute(async (req, res) => {
+    const parsed = z6.object({
+      prompt: z6.string().min(1).max(4e3),
+      modelRefs: z6.array(z6.string().min(1)).min(1).max(6),
+      maxTokens: z6.number().int().min(16).max(512).optional()
+    }).safeParse(req.body ?? {});
+    if (!parsed.success) fail(400, "Provide a prompt and 1-6 models", "invalid_input");
+    const maxTokens = parsed.data.maxTokens ?? 256;
+    const runId = newId("eval");
+    const createdAt = nowIso();
+    db.prepare("INSERT INTO eval_runs (id, created_by, prompt, max_tokens, status, results, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      runId,
+      req.user.id,
+      parsed.data.prompt,
+      maxTokens,
+      "running",
+      "[]",
+      createdAt
+    );
+    const results = [];
+    for (const ref of parsed.data.modelRefs) {
+      const row = db.prepare(
+        `SELECT m.id, m.model_id, m.display_name, m.enabled, m.max_output, p.name AS provider_name, p.kind AS provider_kind,
+                  p.base_url, p.api_key_enc, p.enabled AS provider_enabled, p.scope AS provider_scope
+           FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id WHERE m.id = ? OR m.model_id = ? LIMIT 1`
+      ).get(ref, ref);
+      if (!row) {
+        results.push({ modelRef: ref, modelRowId: null, displayName: ref, error: "Model not found", ok: false });
+        continue;
+      }
+      const base = {
+        modelRef: row.model_id,
+        modelRowId: row.id,
+        displayName: row.display_name,
+        providerName: row.provider_name,
+        providerEnabled: row.provider_enabled === 1,
+        modelEnabled: row.enabled === 1
+      };
+      const started = Date.now();
+      let output = "";
+      let tokensOut = 0;
+      try {
+        const config = providerModelConfig(row);
+        for await (const chunk of streamCompletion(config, {
+          model: row.model_id,
+          messages: [{ role: "user", content: parsed.data.prompt }],
+          maxOutput: Math.min(maxTokens, row.max_output || maxTokens),
+          temperature: 0.2
+        })) {
+          output += chunk;
+          if (output.length > 12e3) break;
+        }
+        tokensOut = estimateTokens(output);
+        results.push({ ...base, ok: true, output, latencyMs: Date.now() - started, tokensOut, completedAt: nowIso() });
+      } catch (err) {
+        results.push({
+          ...base,
+          ok: false,
+          error: err instanceof Error ? err.message.slice(0, 500) : "Evaluation failed",
+          output: "",
+          latencyMs: Date.now() - started,
+          completedAt: nowIso()
+        });
+      }
+    }
+    const completedAt = nowIso();
+    db.prepare("UPDATE eval_runs SET status = ?, results = ?, completed_at = ? WHERE id = ?").run("complete", JSON.stringify(results), completedAt, runId);
+    res.status(201).json({ run: { id: runId, prompt: parsed.data.prompt, maxTokens, createdAt, completedAt, results } });
+  })
+);
+adminUpgradeRouter.get(
+  "/usage",
+  asyncRoute(async (req, res) => {
+    const from = typeof req.query.from === "string" && !Number.isNaN(Date.parse(req.query.from)) ? new Date(req.query.from).toISOString() : new Date(Date.now() - 30 * 24 * 36e5).toISOString();
+    const to = typeof req.query.to === "string" && !Number.isNaN(Date.parse(req.query.to)) ? new Date(req.query.to).toISOString() : new Date(Date.now() + 6e4).toISOString();
+    const userId = typeof req.query.userId === "string" ? req.query.userId : "";
+    const providerId = typeof req.query.providerId === "string" ? req.query.providerId : "";
+    const modelId = typeof req.query.modelId === "string" ? req.query.modelId : "";
+    const clauses = ["e.created_at >= ?", "e.created_at <= ?"];
+    const args = [from, to];
+    if (userId) {
+      clauses.push("e.user_id = ?");
+      args.push(userId);
+    }
+    if (providerId) {
+      clauses.push("e.provider_id = ?");
+      args.push(providerId);
+    }
+    if (modelId) {
+      clauses.push("(e.model_id = ? OR e.model_ref = ?)");
+      args.push(modelId, modelId);
+    }
+    const where = clauses.join(" AND ");
+    const baseSql = `FROM usage_events e
+      LEFT JOIN users u ON u.id = e.user_id
+      LEFT JOIN ai_providers p ON p.id = e.provider_id
+      LEFT JOIN ai_models m ON m.id = COALESCE(e.model_id, (SELECT mm.id FROM ai_models mm WHERE mm.model_id = e.model_ref LIMIT 1))`;
+    const rows = db.prepare(
+      `SELECT e.id, e.user_id, u.email, e.provider_id, p.name AS provider_name, e.model_ref, e.model_id, m.model_id AS model_code,
+                m.display_name AS model_name, m.input_price_per_million, m.output_price_per_million,
+                e.conversation_id, e.kind, e.engine, e.tokens_in, e.tokens_out, e.ok, e.error,
+                e.token_source, e.cost_micros, e.cost_source, e.created_at
+         ${baseSql} WHERE ${where} ORDER BY e.created_at DESC LIMIT 5000`
+    ).all(...args);
+    const summary = { requests: 0, success: 0, failed: 0, tokensIn: 0, tokensOut: 0, costMicros: 0, pricedRequests: 0, unpricedRequests: 0, estimatedTokenRequests: 0, providerTokenRequests: 0 };
+    const users = /* @__PURE__ */ new Map();
+    const providers = /* @__PURE__ */ new Map();
+    const models = /* @__PURE__ */ new Map();
+    const days = /* @__PURE__ */ new Map();
+    const bump = (map, key, base, row) => {
+      let item = map.get(key);
+      if (!item) {
+        item = { ...base, requests: 0, success: 0, failed: 0, tokensIn: 0, tokensOut: 0, tokensTotal: 0, costMicros: 0, pricedRequests: 0, unpricedRequests: 0 };
+        map.set(key, item);
+      }
+      addToBucket(item, row);
+    };
+    const addToBucket = (b, row) => {
+      b.requests += 1;
+      if (row.ok === 1) b.success += 1;
+      else b.failed += 1;
+      b.tokensIn += row.tokens_in || 0;
+      b.tokensOut += row.tokens_out || 0;
+      b.tokensTotal = (b.tokensTotal || 0) + (row.tokens_in || 0) + (row.tokens_out || 0);
+      if (row.cost_source === "pricing" && row.cost_micros > 0) {
+        b.costMicros += row.cost_micros;
+        b.pricedRequests += 1;
+      } else {
+        b.unpricedRequests += 1;
+      }
+    };
+    for (const row of rows) {
+      summary.requests += 1;
+      if (row.ok === 1) summary.success += 1;
+      else summary.failed += 1;
+      summary.tokensIn += row.tokens_in || 0;
+      summary.tokensOut += row.tokens_out || 0;
+      if (row.cost_source === "pricing") {
+        summary.pricedRequests += 1;
+        summary.costMicros += row.cost_micros || 0;
+      } else summary.unpricedRequests += 1;
+      if (row.token_source === "provider") summary.providerTokenRequests += 1;
+      else summary.estimatedTokenRequests += 1;
+      bump(users, row.user_id || "unknown", { userId: row.user_id || null, email: row.email || "Deleted / unknown user" }, row);
+      bump(providers, row.provider_id || "unknown", { providerId: row.provider_id || null, providerName: row.provider_name || "Unknown provider" }, row);
+      const mkey = row.model_id || row.model_ref || "unknown";
+      bump(models, mkey, { modelId: mkey, modelCode: row.model_code || row.model_ref || mkey, displayName: row.model_name || row.model_ref || "Unknown model", pricingConfigured: row.input_price_per_million !== null || row.output_price_per_million !== null }, row);
+      bump(days, String(row.created_at).slice(0, 10), { day: String(row.created_at).slice(0, 10) }, row);
+    }
+    const toArr = (map) => [...map.values()].sort((a, b) => b.requests - a.requests);
+    const filtered = Boolean(userId || providerId || modelId);
+    res.json({
+      range: { from, to },
+      filters: { userId, providerId, modelId },
+      truncated: rows.length === 5e3,
+      summary,
+      byUser: toArr(users),
+      byProvider: toArr(providers),
+      byModel: toArr(models),
+      trends: [...days.values()].sort((a, b) => a.day.localeCompare(b.day)),
+      efficiency: toArr(models).map((m) => ({
+        modelId: m.modelId,
+        modelCode: m.modelCode,
+        displayName: m.displayName,
+        successRate: m.requests ? m.success / m.requests : null,
+        avgTokensPerRequest: m.requests ? Math.round((m.tokensIn + m.tokensOut) / m.requests) : null,
+        avgCostMicrosPerRequest: m.pricedRequests ? Math.round(m.costMicros / m.pricedRequests) : null
+      })),
+      creditsReadiness: {
+        trackingEnabled: true,
+        paymentsEnabled: false,
+        deductionsEnabled: false,
+        note: filtered ? "Filtered view" : "Usage is recorded per user, provider, model and request. No payments or credit deductions are active.",
+        accounts: db.prepare("SELECT COUNT(*) AS n FROM credit_accounts").get().n
+      }
+    });
+  })
+);
+
 // server/routes/uploads.ts
 init_db();
 init_auth();
-import { Router as Router6 } from "express";
+import { Router as Router7 } from "express";
 import multer from "multer";
-import fs4 from "node:fs";
-import path4 from "node:path";
+import fs5 from "node:fs";
+import path5 from "node:path";
 init_crypto();
 init_env();
-var uploadsRouter = Router6();
+var uploadsRouter = Router7();
 uploadsRouter.use(requireAuth);
 var storage = multer.diskStorage({
   destination: (_req, _file, callback) => {
-    fs4.mkdir(UPLOAD_DIR, { recursive: true }, (err) => callback(err, UPLOAD_DIR));
+    fs5.mkdir(UPLOAD_DIR, { recursive: true }, (err) => callback(err, UPLOAD_DIR));
   },
   filename: (_req, file, callback) => {
-    const ext = path4.extname(file.originalname).toLowerCase().replace(/[^.a-z0-9]/g, "").slice(0, 10);
+    const ext = path5.extname(file.originalname).toLowerCase().replace(/[^.a-z0-9]/g, "").slice(0, 10);
     callback(null, `${Date.now().toString(36)}-${randomToken(8)}${ext}`);
   }
 });
@@ -3433,7 +5138,7 @@ uploadsRouter.post(
         req.user.id,
         projectId,
         conversationId,
-        path4.basename(file.originalname).slice(0, 200),
+        path5.basename(file.originalname).slice(0, 200),
         file.filename,
         file.mimetype || "application/octet-stream",
         file.size,
@@ -3442,7 +5147,7 @@ uploadsRouter.post(
       );
       return {
         id,
-        filename: path4.basename(file.originalname),
+        filename: path5.basename(file.originalname),
         mime: file.mimetype,
         size: file.size,
         kind,
@@ -3469,7 +5174,7 @@ uploadsRouter.delete(
     if (!row) fail(404, "File not found", "upload_not_found");
     db.prepare("DELETE FROM uploads WHERE id = ?").run(row.id);
     try {
-      fs4.unlinkSync(path4.join(UPLOAD_DIR, row.stored_name));
+      fs5.unlinkSync(path5.join(UPLOAD_DIR, row.stored_name));
     } catch {
     }
     res.json({ ok: true });
@@ -3485,7 +5190,7 @@ uploadsRouter.post(
     const project = db.prepare("SELECT id, owner_id FROM projects WHERE id = ?").get(projectId);
     if (!project || project.owner_id !== req.user.id && req.user.role === "user") fail(404, "Project not found", "project_not_found");
     if (row.kind !== "code" && row.kind !== "document") fail(400, "Only text-based files can be added to a project", "unsupported_file");
-    const content = fs4.readFileSync(path4.join(UPLOAD_DIR, row.stored_name), "utf8");
+    const content = fs5.readFileSync(path5.join(UPLOAD_DIR, row.stored_name), "utf8");
     const targetPath = sanitizeRelPath(String(req.body?.path ?? row.filename));
     const result = upsertProjectFile(project.id, targetPath, content);
     db.prepare("UPDATE uploads SET project_id = ? WHERE id = ?").run(project.id, row.id);
@@ -3494,8 +5199,8 @@ uploadsRouter.post(
 );
 
 // server/index.ts
-fs5.mkdirSync(DATA_DIR, { recursive: true });
-fs5.mkdirSync(UPLOAD_DIR, { recursive: true });
+fs6.mkdirSync(DATA_DIR, { recursive: true });
+fs6.mkdirSync(UPLOAD_DIR, { recursive: true });
 migrate();
 seedSettings();
 var app = express();
@@ -3527,7 +5232,7 @@ app.get("/api/bootstrap", (req, res) => {
       maxUploadMb: settings.maxUploadMb
     },
     oauth: oauthAvailability(),
-    user: req.user
+    user: req.user ?? null
   });
 });
 app.use("/api/preview", previewRouter);
@@ -3535,16 +5240,19 @@ app.use("/api/auth", authRouter);
 app.use("/api", oauthRouter);
 app.use("/api", chatRouter);
 app.use("/api", projectsRouter);
+app.use("/api/local-agent", agentRouter);
 app.use("/api/admin", adminRouter);
+app.use("/api/admin", adminUpgradeRouter);
+app.use("/api", platformUpgradeRouter);
 app.use("/api", githubRouter);
 app.use("/api", uploadsRouter);
 app.use("/api", (_req, res) => {
   res.status(404).json({ error: "Endpoint not found", code: "not_found" });
 });
-if (fs5.existsSync(CLIENT_DIR)) {
+if (fs6.existsSync(CLIENT_DIR)) {
   app.use(
     "/assets",
-    express.static(path5.join(CLIENT_DIR, "assets"), { immutable: true, maxAge: "1y", fallthrough: true })
+    express.static(path6.join(CLIENT_DIR, "assets"), { immutable: true, maxAge: "1y", fallthrough: true })
   );
   app.use(express.static(CLIENT_DIR, { index: false, maxAge: "1h" }));
   app.get("/{*splat}", (req, res, next) => {
@@ -3552,7 +5260,7 @@ if (fs5.existsSync(CLIENT_DIR)) {
       next();
       return;
     }
-    res.sendFile(path5.join(CLIENT_DIR, "index.html"));
+    res.sendFile(path6.join(CLIENT_DIR, "index.html"));
   });
 } else {
   app.get("/", (_req, res) => {
