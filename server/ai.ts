@@ -86,6 +86,21 @@ async function readError(response: Response): Promise<string> {
   }
 }
 
+/**
+ * Chat completions must come back as JSON/SSE. A misrouted or misconfigured base URL often
+ * returns an HTML error/login page; streaming that markup into the assistant bubble would
+ * present unrelated page HTML as an AI answer.
+ */
+function assertNotHtmlResponse(response: Response): void {
+  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+  if (contentType.includes('text/html') || contentType.includes('application/xhtml+xml')) {
+    throw new ProviderError(
+      'The provider endpoint returned an HTML page instead of an AI API response. Check the provider Base URL (it should be the API root, for example https://api.openai.com/v1 or https://ollama.com/v1).',
+      502,
+    );
+  }
+}
+
 function trimBaseUrl(baseUrl: string | null | undefined, fallback: string): string {
   const value = (baseUrl || fallback).trim();
   return value.replace(/\/+$/, '');
@@ -138,6 +153,7 @@ export async function* streamCompletion(provider: ProviderConfig, options: Compl
         signal: options.signal,
       });
       if (!response.ok) throw new ProviderError(await readError(response), response.status);
+      assertNotHtmlResponse(response);
       for await (const data of parseSse(response)) {
         try {
           const parsed = JSON.parse(data) as {
@@ -175,6 +191,7 @@ export async function* streamCompletion(provider: ProviderConfig, options: Compl
         signal: options.signal,
       });
       if (!response.ok) throw new ProviderError(await readError(response), response.status);
+      assertNotHtmlResponse(response);
       for await (const data of parseSse(response)) {
         try {
           const parsed = JSON.parse(data) as {
@@ -210,6 +227,7 @@ export async function* streamCompletion(provider: ProviderConfig, options: Compl
         signal: options.signal,
       });
       if (!response.ok) throw new ProviderError(await readError(response), response.status);
+      assertNotHtmlResponse(response);
       for await (const data of parseSse(response)) {
         try {
           const parsed = JSON.parse(data) as {
@@ -251,6 +269,7 @@ export async function listProviderModels(provider: ProviderConfig): Promise<stri
     const base = trimBaseUrl(provider.baseUrl, 'https://api.openai.com/v1');
     const response = await fetch(`${base}/models`, { headers: { Authorization: `Bearer ${provider.apiKey}` } });
     if (!response.ok) throw new ProviderError(await readError(response), response.status);
+    assertNotHtmlResponse(response);
     const parsed = (await response.json()) as { data?: Array<{ id?: string }> };
     return (parsed.data ?? []).map((m) => m.id).filter((id): id is string => Boolean(id)).sort();
   }

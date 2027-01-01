@@ -184,7 +184,12 @@ export function buildPrompt(conversationId: string, model: ResolvedModel, userPr
     | { project_id: string | null }
     | undefined;
   const projectSection = conversation?.project_id ? projectContext(conversation.project_id, userPrompt) : '';
-  const system: ChatMessage = { role: 'system', content: `${systemPrompt}${projectSection}` };
+  const fileProtocol =
+    '\n\n## Workspace file protocol\n' +
+    'When you create, modify or fix application files for the user, write every complete file inside a fenced block exactly like:\n' +
+    '```file path=index.html\n<full file content>\n```\n' +
+    'Output complete file contents (never ellipses or partial snippets) and keep paths relative to the project root (index.html, styles.css, app.js). Use index.html as the entry page for any web application. Brief explanations may surround the blocks, but never paste an entire generated HTML document outside a ```file block.\n';
+  const system: ChatMessage = { role: 'system', content: `${systemPrompt}${fileProtocol}${projectSection}` };
 
   const history = db
     .prepare(
