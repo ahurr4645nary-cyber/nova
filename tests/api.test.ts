@@ -562,8 +562,8 @@ test('per-user model permissions gate listing and direct chat execution', async 
   assert.equal(hidden.status, 200, hidden.text);
   assert.ok(!hidden.json.models.some((model: any) => model.ref === mockModelRef), 'individual mode with no grants must hide the model');
 
-  const refused = await sendMessage(otherCookie, { content: 'Should be denied', clientRequestId: requestId('denied') });
-  assert.ok(refused.status === 403 || refused.events.some((event) => event.event === 'error'), refused.text);
+  const refused = await sendMessage(otherCookie, { content: 'Should be denied', modelRef: mockModelRef, clientRequestId: requestId('denied') });
+  assert.equal(refused.status, 403, `direct chat against a hidden model must be refused: ${refused.text}`);
   assert.ok(!refused.text.includes('Hello from the mock provider'), 'a denied user must not receive a model response');
 
   const allow = await api(`/api/admin/access/users/${member.id}/models/${modelId}`, {
