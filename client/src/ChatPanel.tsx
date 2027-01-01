@@ -227,6 +227,7 @@ export function ChatPanel({
     const controller = new AbortController();
     abortRef.current = controller;
     let streamedConversationId = currentConversation ?? '';
+    let streamedProjectId = projectId ?? null;
     let failure: StreamError | null = null;
 
     try {
@@ -247,6 +248,10 @@ export function ChatPanel({
               onConversationId(data.conversationId);
               conversationIdRef.current = data.conversationId;
             }
+            if (data.projectId && data.projectId !== projectId) {
+              streamedProjectId = data.projectId;
+              onProjectId(data.projectId);
+            }
             setMessages((current) =>
               current.map((message) =>
                 message.id === tempId
@@ -256,10 +261,12 @@ export function ChatPanel({
             );
           },
           onDelta: (text) => setStreamText((current) => current + text),
-          onFiles: (applied) => {
+          onFiles: (applied, filesProjectId) => {
             if (applied.length > 0) {
               setAppliedFiles(applied);
-              if (projectId) onOpenWorkspace(projectId);
+              if (filesProjectId) streamedProjectId = filesProjectId;
+              const targetProjectId = filesProjectId || streamedProjectId || projectId;
+              if (targetProjectId) onOpenWorkspace(targetProjectId);
             }
           },
           onError: (data) => {
@@ -287,6 +294,9 @@ export function ChatPanel({
         await loadMessages(targetId);
       }
       onRefreshConversations();
+      if (streamedProjectId && streamedProjectId !== projectId) {
+        setAppliedFiles([]);
+      }
       if (failure) toast.push(failure.message, 'error');
     }
   };

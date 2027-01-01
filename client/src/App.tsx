@@ -48,6 +48,14 @@ export function App() {
     void loadBoot();
   }, [loadBoot]);
 
+  // When any API call reports a lost session (expired or server storage reset), reload the
+  // boot payload so the UI returns to sign-in instead of failing with stale user state.
+  useEffect(() => {
+    const onUnauthorized = () => void loadBoot();
+    window.addEventListener('nova:unauthorized', onUnauthorized);
+    return () => window.removeEventListener('nova:unauthorized', onUnauthorized);
+  }, [loadBoot]);
+
   // Branding: the admin-managed platform name drives the document title and metadata.
   // This is presentation only — routes, preview URLs and OAuth callback paths are never derived from it.
   const platformName = boot?.settings.platformName ?? '';
