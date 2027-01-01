@@ -1668,7 +1668,8 @@ function buildPrompt(conversationId, model, userPrompt) {
   const systemPrompt = getSetting("system_prompt", "You are NOVA, an expert full-stack engineer.");
   const conversation = db.prepare("SELECT project_id FROM conversations WHERE id = ?").get(conversationId);
   const projectSection = conversation?.project_id ? projectContext(conversation.project_id, userPrompt) : "";
-  const system = { role: "system", content: `${systemPrompt}${projectSection}` };
+  const fileProtocol = "\n\n## Workspace file protocol\nWhen you create, modify or fix application files for the user, write every complete file inside a fenced block exactly like:\n```file path=index.html\n<full file content>\n```\nOutput complete file contents (never ellipses or partial snippets) and keep paths relative to the project root (index.html, styles.css, app.js). Use index.html as the entry page for any web application. Brief explanations may surround the blocks, but never paste an entire generated HTML document outside a ```file block.\n";
+  const system = { role: "system", content: `${systemPrompt}${fileProtocol}${projectSection}` };
   const history = db.prepare(
     `SELECT role, content, status FROM messages WHERE conversation_id = ? AND status = 'complete' AND role IN ('user','assistant')
        ORDER BY created_at DESC, rowid DESC LIMIT 60`
@@ -1843,6 +1844,15 @@ async function readError(response) {
     return `HTTP ${response.status}`;
   }
 }
+function assertNotHtmlResponse(response) {
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  if (contentType.includes("text/html") || contentType.includes("application/xhtml+xml")) {
+    throw new ProviderError(
+      "The provider endpoint returned an HTML page instead of an AI API response. Check the provider Base URL (it should be the API root, for example https://api.openai.com/v1 or https://ollama.com/v1).",
+      502
+    );
+  }
+}
 function trimBaseUrl(baseUrl3, fallback) {
   const value = (baseUrl3 || fallback).trim();
   return value.replace(/\/+$/, "");
@@ -1891,6 +1901,7 @@ async function* streamCompletion(provider, options) {
         signal: options.signal
       });
       if (!response.ok) throw new ProviderError(await readError(response), response.status);
+      assertNotHtmlResponse(response);
       for await (const data of parseSse(response)) {
         try {
           const parsed = JSON.parse(data);
@@ -1925,6 +1936,7 @@ async function* streamCompletion(provider, options) {
         signal: options.signal
       });
       if (!response.ok) throw new ProviderError(await readError(response), response.status);
+      assertNotHtmlResponse(response);
       for await (const data of parseSse(response)) {
         try {
           const parsed = JSON.parse(data);
@@ -1954,6 +1966,7 @@ async function* streamCompletion(provider, options) {
         signal: options.signal
       });
       if (!response.ok) throw new ProviderError(await readError(response), response.status);
+      assertNotHtmlResponse(response);
       for await (const data of parseSse(response)) {
         try {
           const parsed = JSON.parse(data);
@@ -1986,6 +1999,7 @@ async function listProviderModels(provider) {
     const base2 = trimBaseUrl(provider.baseUrl, "https://api.openai.com/v1");
     const response2 = await fetch(`${base2}/models`, { headers: { Authorization: `Bearer ${provider.apiKey}` } });
     if (!response2.ok) throw new ProviderError(await readError(response2), response2.status);
+    assertNotHtmlResponse(response2);
     const parsed2 = await response2.json();
     return (parsed2.data ?? []).map((m) => m.id).filter((id) => Boolean(id)).sort();
   }
@@ -2460,6 +2474,25 @@ var sendSchema = z2.object({
   attachments: z2.array(attachmentSchema).max(8).optional()
 });
 var TEXT_KINDS = /* @__PURE__ */ new Set(["code", "document"]);
+var BUILD_INTENT = /\b(create|build|make|generate|develop|design|scaffold|code)\b|اعمل|اصنع|ابن|انشئ|أنشئ|صمم/i;
+var BUILD_TARGET = /\b(app|application|website|web app|site|landing|page|calculator|dashboard|todo|game|portfolio|form|component|clone|ui|html|css|js|react)\b|تطبيق|موقع|صفحة|لعبة|حاسبة/i;
+function isBuildRequest(text) {
+  return BUILD_INTENT.test(text) && BUILD_TARGET.test(text);
+}
+function isNovaInfrastructureDocument(content) {
+  return /src=["']\/assets\/index-[^"']+\.js["']/.test(content) || /\/api\/(auth|chat|admin|local-agent)\b/.test(content) || /id=["']root["'][^>]*>\s*<\/?div[^>]*>\s*<script[^>]+\/assets\//.test(content);
+}
+function fallbackHtmlDocument(text) {
+  const fenced = text.match(/```(?:html)?[ \t]*\n([\s\S]*?)```/i);
+  if (fenced && /<!doctype html|<html[\s>]/i.test(fenced[1])) {
+    return { path: "index.html", content: fenced[1].trim() };
+  }
+  const start = text.search(/<!doctype html|<html[\s>]/i);
+  if (start === -1) return null;
+  const endMatch = /<\/html>/i.exec(text.slice(start));
+  if (!endMatch) return null;
+  return { path: "index.html", content: text.slice(start, start + endMatch.index + endMatch[0].length).trim() };
+}
 function attachmentContext(ownerId, ids) {
   if (ids.length === 0) return { text: "", ids: [] };
   const placeholders = ids.map(() => "?").join(",");
@@ -2524,6 +2557,14 @@ ${attachments.text}`.trim() : body.content.trim();
       res.json({ duplicate: true, conversationId: conversation.id, userMessage: existing });
       return;
     }
+    let autoCreatedProjectId = null;
+    if (!conversation.project_id && !existing && isBuildRequest(body.content)) {
+      const projectName = body.content.replace(/\s+/g, " ").trim().slice(0, 60) || "New project";
+      const created = createProject(user.id, { name: projectName, description: "Generated from chat", template: "blank" });
+      db.prepare("UPDATE conversations SET project_id = ? WHERE id = ? AND owner_id = ?").run(created.id, conversation.id, user.id);
+      autoCreatedProjectId = created.id;
+      conversation = ownedConversation(conversation.id, user.id);
+    }
     const now = nowIso();
     let userMessageId = existing?.id ?? "";
     const persistUserMessage = db.transaction(() => {
@@ -2578,6 +2619,7 @@ data: ${JSON.stringify(data)}
     sendEvent("start", {
       conversationId: verified.id,
       userMessageId,
+      projectId: verified.project_id ?? null,
       model: { ref: model.modelRowId, id: model.modelId, name: model.displayName, provider: model.providerName }
     });
     let assistantText = "";
@@ -2720,21 +2762,32 @@ data: ${JSON.stringify(data)}
       return;
     }
     let appliedFiles = [];
-    if (!failed && finalText && verified.project_id) {
+    const currentProjectId = ownedConversation(verified.id, user.id).project_id;
+    if (!failed && finalText && currentProjectId) {
       try {
-        const blocks = extractFileBlocks(assistantText);
-        if (blocks.length > 0) appliedFiles = applyFileBlocks(verified.project_id, blocks);
+        let blocks = extractFileBlocks(assistantText).filter((block) => !isNovaInfrastructureDocument(block.content));
+        if (blocks.length === 0) {
+          const fallback = fallbackHtmlDocument(assistantText);
+          if (fallback && !isNovaInfrastructureDocument(fallback.content)) blocks = [fallback];
+        }
+        if (blocks.length > 0) {
+          if (autoCreatedProjectId === currentProjectId) {
+            db.prepare("DELETE FROM project_files WHERE project_id = ?").run(currentProjectId);
+          }
+          appliedFiles = applyFileBlocks(currentProjectId, blocks);
+        }
       } catch (err) {
         logError("chat.apply_files", err instanceof Error ? err.message : String(err), null, user.id);
       }
     }
-    if (appliedFiles.length > 0) sendEvent("files", { applied: appliedFiles });
+    if (appliedFiles.length > 0) sendEvent("files", { applied: appliedFiles, projectId: currentProjectId });
     if (failed) {
       sendEvent("error", { message: failureMessage, code: "provider_error", retryable: true });
     } else {
       sendEvent("done", {
         conversationId: verified.id,
         messageId: assistantMessageId,
+        projectId: currentProjectId,
         stopped: clientGone,
         appliedFiles
       });
