@@ -3,6 +3,7 @@ import { api, ApiError, previewUrl } from './api';
 import { useI18n } from './i18n';
 import type { Project, ProjectFile } from './types';
 import { EmptyState, Icon, Spinner, useToast } from './ui';
+import { GitHubPublishModal } from './AdminExtras';
 
 interface Props {
   projectId: string | null;
@@ -30,6 +31,7 @@ export function Workspace({ projectId, projects, onProjectChange, refreshToken }
   const [filter, setFilter] = useState('');
   const [newPath, setNewPath] = useState('');
   const [creating, setCreating] = useState(false);
+  const [publishOpen, setPublishOpen] = useState(false);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
 
   const dirty = content !== original;
@@ -224,6 +226,11 @@ export function Workspace({ projectId, projects, onProjectChange, refreshToken }
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => setPreviewKey((key) => key + 1)}>
             <Icon name="refresh" size={14} /> {t('workspace.refresh')}
           </button>
+          {projectId ? (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setPublishOpen(true)}>
+              <Icon name="github" size={14} /> {t('upgrade.publish')}
+            </button>
+          ) : null}
           <a className="btn btn-ghost btn-sm" href={previewSrc} target="_blank" rel="noreferrer">
             <Icon name="external" size={14} /> {t('workspace.openTab')}
           </a>
@@ -344,6 +351,12 @@ export function Workspace({ projectId, projects, onProjectChange, refreshToken }
           </section>
         ) : null}
       </div>
+      <GitHubPublishModal
+        projectId={projectId ?? ''}
+        projectName={project?.name}
+        open={publishOpen && Boolean(projectId)}
+        onClose={() => setPublishOpen(false)}
+      />
     </div>
   );
 }

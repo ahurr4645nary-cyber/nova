@@ -3,10 +3,13 @@ import { api, ApiError } from './api';
 import { useI18n } from './i18n';
 import type { User } from './types';
 import { ConfirmButton, Icon, Modal, Spinner, Switch, relativeTime, useToast } from './ui';
+import { EvalPanel, InfrastructurePanel, LocalAiAccessPanel, PermissionsPanel, RoutingPanel, UsagePanel } from './AdminExtras';
 
 interface Provider {
   id: string;
   kind: 'openai' | 'openai_compatible' | 'anthropic' | 'gemini';
+  scope?: 'shared' | 'local' | 'cloud';
+  audience?: 'all' | 'admins' | 'invited';
   name: string;
   baseUrl: string | null;
   enabled: boolean;
@@ -76,7 +79,7 @@ interface LogRow {
   created_at: string;
 }
 
-type Tab = 'overview' | 'providers' | 'models' | 'users' | 'settings' | 'logs';
+type Tab = 'overview' | 'providers' | 'models' | 'users' | 'permissions' | 'localAi' | 'routing' | 'eval' | 'usageCosts' | 'infrastructure' | 'settings' | 'logs';
 
 const KINDS: Provider['kind'][] = ['openai', 'openai_compatible', 'anthropic', 'gemini'];
 
@@ -95,6 +98,8 @@ export function AdminPanel({ me, onSettingsSaved }: { me: User; onSettingsSaved?
   const [providerModal, setProviderModal] = useState(false);
   const [editing, setEditing] = useState<Provider | null>(null);
   const [kind, setKind] = useState<Provider['kind']>('openai');
+  const [scope, setScope] = useState<'shared' | 'local' | 'cloud'>('shared');
+  const [audience, setAudience] = useState<'all' | 'admins' | 'invited'>('all');
   const [name, setName] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
@@ -158,6 +163,8 @@ export function AdminPanel({ me, onSettingsSaved }: { me: User; onSettingsSaved?
   const openProviderModal = (provider: Provider | null) => {
     setEditing(provider);
     setKind(provider?.kind ?? 'openai');
+    setScope(provider?.scope ?? 'shared');
+    setAudience(provider?.audience ?? 'all');
     setName(provider?.name ?? '');
     setBaseUrl(provider?.baseUrl ?? '');
     setApiKey('');
@@ -168,7 +175,7 @@ export function AdminPanel({ me, onSettingsSaved }: { me: User; onSettingsSaved?
     if (!name.trim()) return;
     setSaving(true);
     try {
-      const body = { kind, name: name.trim(), baseUrl: baseUrl.trim() || null, ...(apiKey ? { apiKey: apiKey.trim() } : {}) };
+      const body = { kind, scope, audience, name: name.trim(), baseUrl: baseUrl.trim() || null, ...(apiKey ? { apiKey: apiKey.trim() } : {}) };
       if (editing) await api.patch(`/admin/providers/${editing.id}`, body);
       else await api.post('/admin/providers', body);
       setProviderModal(false);
@@ -333,7 +340,7 @@ export function AdminPanel({ me, onSettingsSaved }: { me: User; onSettingsSaved?
       </div>
 
       <div className="segmented admin-tabs">
-        {(['overview', 'providers', 'models', 'users', 'settings', 'logs'] as Tab[]).map((item) => (
+        {(['overview', 'providers', 'models', 'users', 'permissions', 'localAi', 'routing', 'eval', 'usageCosts', 'infrastructure', 'settings', 'logs'] as Tab[]).map((item) => (
           <button key={item} type="button" className={tab === item ? 'active' : ''} onClick={() => setTab(item)}>
             {t(`admin.${item}`)}
           </button>
@@ -649,6 +656,13 @@ export function AdminPanel({ me, onSettingsSaved }: { me: User; onSettingsSaved?
         </div>
       ) : null}
 
+      {tab === 'permissions' ? <PermissionsPanel /> : null}
+      {tab === 'localAi' ? <LocalAiAccessPanel /> : null}
+      {tab === 'routing' ? <RoutingPanel /> : null}
+      {tab === 'eval' ? <EvalPanel /> : null}
+      {tab === 'usageCosts' ? <UsagePanel /> : null}
+      {tab === 'infrastructure' ? <InfrastructurePanel /> : null}
+
       {tab === 'logs' ? (
         <>
           {status ? (
@@ -696,6 +710,22 @@ export function AdminPanel({ me, onSettingsSaved }: { me: User; onSettingsSaved?
                 {item}
               </option>
             ))}
+          </select>
+        </label>
+        <label className="field">
+          <span>{t('admin.scope')}</span>
+          <select value={scope} onChange={(event) => setScope(event.target.value as 'shared' | 'local' | 'cloud')}>
+            <option value="shared">{t('admin.scopeShared')}</option>
+            <option value="local">{t('admin.scopeLocal')}</option>
+            <option value="cloud">{t('admin.scopeCloud')}</option>
+          </select>
+        </label>
+        <label className="field">
+          <span>{t('admin.audience')}</span>
+          <select value={audience} onChange={(event) => setAudience(event.target.value as 'all' | 'admins' | 'invited')}>
+            <option value="all">{t('admin.audienceAll')}</option>
+            <option value="admins">{t('admin.audienceAdmins')}</option>
+            <option value="invited">{t('admin.audienceInvited')}</option>
           </select>
         </label>
         <label className="field">
