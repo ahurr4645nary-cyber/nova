@@ -516,3 +516,141 @@ test('the second account cannot escalate itself to owner or admin', async () => 
   assert.equal(selfPromote.status, 400);
   assert.equal(selfPromote.json.code, 'protected_owner');
 });
+
+test('new administrative endpoints enforce admin authorization and report usage', async () => {
+  const paths = [
+    '/api/admin/groups',
+    '/api/admin/access/users',
+    '/api/admin/local-ai/access',
+    '/api/admin/routing',
+    '/api/admin/eval',
+    '/api/admin/usage',
+    '/api/admin/infrastructure',
+    '/api/admin/backups',
+  ];
+  for (const pathname of paths) {
+    const anonymous = await api(pathname);
+    assert.equal(anonymous.status, 401, `${pathname} must require authentication`);
+    const member = await api(pathname, { cookie: otherCookie });
+    assert.equal(member.status, 403, `${pathname} must reject ordinary users`);
+    const owner = await api(pathname, { cookie: ownerCookie });
+    assert.equal(owner.status, 200, `${pathname} failed for the owner: ${owner.text}`);
+  }
+
+  const usage = await api('/api/admin/usage', { cookie: ownerCookie });
+  assert.ok(usage.json.summary.requests >= 1, 'completed chat requests must be recorded in usage');
+  assert.ok(!usage.text.includes('test-key'), 'usage responses must never expose provider keys');
+
+  const platform = await api('/api/local-ai/me', { cookie: otherCookie });
+  assert.equal(platform.status, 200, platform.text);
+});
+
+test('per-user model permissions gate listing and direct chat execution', async () => {
+  const users = await api('/api/admin/users?q=member@example.com', { cookie: ownerCookie });
+  const member = users.json.users.find((user: any) => user.email === 'member@example.com');
+  assert.ok(member, 'expected the second account');
+  const modelId = encodeURIComponent(mockModelRef);
+
+  const individual = await api(`/api/admin/access/users/${member.id}`, {
+    method: 'PUT',
+    cookie: ownerCookie,
+    body: { mode: 'individual', enabled: true },
+  });
+  assert.equal(individual.status, 200, individual.text);
+
+  const hidden = await api('/api/models', { cookie: otherCookie });
+  assert.equal(hidden.status, 200, hidden.text);
+  assert.ok(!hidden.json.models.some((model: any) => model.ref === mockModelRef), 'individual mode with no grants must hide the model');
+
+  const refused = await sendMessage(otherCookie, { content: 'Should be denied', clientRequestId: requestId('denied') });
+  assert.ok(refused.status === 403 || refused.events.some((event) => event.event === 'error'), refused.text);
+  assert.ok(!refused.text.includes('Hello from the mock provider'), 'a denied user must not receive a model response');
+
+  const allow = await api(`/api/admin/access/users/${member.id}/models/${modelId}`, {
+    method: 'PUT',
+    cookie: ownerCookie,
+    body: { effect: 'allow' },
+  });
+  assert.equal(allow.status, 200, allow.text);
+  const visible = await api('/api/models', { cookie: otherCookie });
+  assert.ok(visible.json.models.some((model: any) => model.ref === mockModelRef), 'an explicit allow must make the model visible');
+
+  const denied = await api(`/api/admin/access/users/${member.id}/models/${modelId}`, {
+    method: 'PUT',
+    cookie: ownerCookie,
+    body: { effect: 'deny' },
+  });
+  assert.equal(denied.status, 200, denied.text);
+  const blocked = await api('/api/models', { cookie: otherCookie });
+  assert.ok(!blocked.json.models.some((model: any) => model.ref === mockModelRef), 'an explicit deny must override other grants');
+
+  await api(`/api/admin/access/users/${member.id}/models/${modelId}`, { method: 'DELETE', cookie: ownerCookie });
+  const restored = await api(`/api/admin/access/users/${member.id}`, {
+    method: 'PUT',
+    cookie: ownerCookie,
+    body: { mode: 'inherit', enabled: true },
+  });
+  assert.equal(restored.status, 200, restored.text);
+  const afterRestore = await api('/api/models', { cookie: otherCookie });
+  assert.ok(afterRestore.json.models.some((model: any) => model.ref === mockModelRef), 'inherited access must be restored');
+});
+
+test('local AI providers stay private until the administrator grants access', async () => {
+  const provider = await api('/api/admin/providers', {
+    method: 'POST',
+    cookie: ownerCookie,
+    body: {
+      kind: 'openai_compatible',
+      name: 'Admin Local Private',
+      baseUrl: 'http://localhost:11434/v1',
+      apiKey: 'local-secret',
+      scope: 'local',
+      audience: 'invited',
+    },
+  });
+  assert.equal(provider.status, 201, provider.text);
+  const localProviderId = provider.json.provider.id;
+
+  const model = await api(`/api/admin/providers/${localProviderId}/models`, {
+    method: 'POST',
+    cookie: ownerCookie,
+    body: { modelId: 'local-chat', displayName: 'Private Local Chat' },
+  });
+  assert.equal(model.status, 201, model.text);
+  const localModelRef = model.json.model.id;
+
+  const before = await api('/api/models', { cookie: otherCookie });
+  assert.ok(!before.json.models.some((modelItem: any) => modelItem.ref === localModelRef || modelItem.name === 'Private Local Chat'), 'private local models must not be offered before authorization');
+
+  const users = await api('/api/admin/users?q=member@example.com', { cookie: ownerCookie });
+  const member = users.json.users.find((user: any) => user.email === 'member@example.com');
+  assert.ok(member, 'expected the second account');
+
+  const membersBefore = await api('/api/local-ai/me', { cookie: otherCookie });
+  assert.ok(!membersBefore.text.includes('"granted"'), 'a new user must not be automatically granted local AI access');
+
+  const grant = await api(`/api/admin/local-ai/access/${member.id}`, {
+    method: 'PUT',
+    cookie: ownerCookie,
+    body: { status: 'granted', note: 'test grant' },
+  });
+  assert.equal(grant.status, 200, grant.text);
+
+  const accessList = await api('/api/admin/local-ai/access', { cookie: ownerCookie });
+  assert.equal(accessList.status, 200, accessList.text);
+  assert.match(accessList.text, /member@example\.com/);
+  assert.match(accessList.text, /granted/);
+
+  const membersAfter = await api('/api/local-ai/me', { cookie: otherCookie });
+  assert.match(membersAfter.text, /granted/, 'the granted account must see its local AI authorization status');
+
+  const revoke = await api(`/api/admin/local-ai/access/${member.id}`, {
+    method: 'PUT',
+    cookie: ownerCookie,
+    body: { status: 'revoked' },
+  });
+  assert.equal(revoke.status, 200, revoke.text);
+  const membersRevoked = await api('/api/local-ai/me', { cookie: otherCookie });
+  assert.ok(!membersRevoked.text.includes('"granted"'), 'revoked local AI access must disappear immediately');
+  assert.ok(!accessList.text.includes('local-secret'), 'local provider secrets must never be exposed');
+});
